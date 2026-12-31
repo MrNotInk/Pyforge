@@ -1,0 +1,662 @@
+"""PyForge AOT compiler backends.
+
+Modes
+-----
+binary    (default)  A single ELF/Mach-O executable with the program compiled
+                     in via Cython `--embed`.  Links the system libpython, so
+                     it is *not* standalone — it is just a fast binary.
+onefile   (--onefile) The binary plus everything it needs at runtime
+                     (libpython + the stdlib modules actually imported +
+                     any `--data` files) packed into ONE self-extracting
+                     file.  First run extracts to a cache dir in $TMPDIR,
+                     later runs reuse it.  No Python install required on
+                     the target (same OS/arch/libc assumed, like Nuitka).
+module               A `.so` CPython extension module you can `import`.
+
+All modes share the Nuitka-style front-end: constant-folding optimizer,
+typed-Cython codegen, whole-program import following (`--embed-modules`),
+then Cython -> C -> gcc.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tarfile
+import time
+from dataclasses import dataclass, field
+from io import BytesIO
+from pathlib import Path
+
+from . import __version__
+from .codegen import generate_pyx
+
+LogFn = object  # callable[[str], None] | None
+
+
+class BuildError(RuntimeError):
+    pass
+
+
+@dataclass
+class BuildConfig:
+    entry: Path
+    output: Path | None = None
+    mode: str = "binary"                 # binary | onefile | module
+    backend: str = "cython"              # cython | nuitka (experimental)
+    aggressive_types: bool = True
+    safe_types: bool = False
+    boundscheck: bool = False
+    follow_imports: bool = True
+    lto: bool = False
+    fastmath: bool = False
+    native: bool = False
+    strip: bool = False
+    data_files: list[str] = field(default_factory=list)   # "src[:dest]"
+    work_dir: Path | None = None
+    keep_build: bool = False
+
+
+@dataclass
+class BuildResult:
+    output: Path
+    mode: str
+    size_bytes: int
+    build_seconds: float
+    report: dict
+    pyx_preview: str = ""
+
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+def _run(cmd: list[str], cwd: Path | None = None, what: str = "command") -> str:
+    proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None,
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+        raise BuildError(f"{what} failed: {' '.join(map(shlex.quote, cmd))}\n{tail}")
+    return proc.stdout
+
+
+def _python3_config(*flags: str) -> list[str]:
+    """Compiler/linker flags derived from the *running* interpreter.
+
+    Deliberately NOT via a `python3-config` found on PATH: on machines with
+    several Pythons (uv venvs, system Python, ...) PATH's python3-config may
+    belong to a different version than the interpreter running PyForge.
+    Linking against that libpython while staging this interpreter's stdlib
+    produces a binary whose embedded interpreter parses a foreign-version
+    stdlib (the classic "SyntaxError in annotationlib.py" onefile failure).
+    sysconfig always describes the interpreter we are actually running.
+    """
+    flag = flags[0] if flags else "--cflags"
+    include = sysconfig.get_config_var("INCLUDEPY") or sysconfig.get_paths()["include"]
+    if flag.startswith("--cflags") or flag.startswith("--includes"):
+        return [f"-I{include}"]
+    # --ldflags (with or without --embed): link the shared libpython
+    libdir = sysconfig.get_config_var("LIBDIR") or ""
+    ldlib = sysconfig.get_config_var("LDLIBRARY") or "libpython3.13.so"
+    name = ldlib
+    if name.startswith("lib"):
+        name = name[3:]
+    name = re.sub(r"\.(so|dylib|a)(\..*)?$", "", name)
+    flags_out = [f"-L{libdir}", f"-l{name}"]
+    if platform.system() != "Darwin":
+        flags_out += ["-ldl", "-lm"]
+    return flags_out
+
+
+def _cc() -> str:
+    cc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+    if not cc:
+        raise BuildError("no C compiler found — install gcc (Linux), clang (macOS) or set $CC")
+    return cc
+
+
+def _cython_cmd() -> list[str]:
+    exe = shutil.which("cython")
+    if exe:
+        return [exe]
+    if importlib_find("Cython"):
+        return [sys.executable, "-m", "cython"]
+    raise BuildError("Cython is not installed — run: pip install \"Cython>=3.0\"")
+
+
+def importlib_find(name: str) -> bool:
+    import importlib.util
+    return importlib.util.find_spec(name) is not None
+
+
+def _opt_flags(cfg: BuildConfig) -> list[str]:
+    flags = ["-O3"]
+    if cfg.fastmath:
+        flags.append("-ffast-math")
+    if cfg.native:
+        flags.append("-march=native")
+    if cfg.lto:
+        flags.append("-flto")
+    return flags
+
+
+def _safe_module_name(stem: str) -> str:
+    cleaned = re.sub(r"\W", "_", stem)
+    if cleaned and cleaned[0].isdigit():
+        cleaned = "m_" + cleaned
+    return cleaned or "app"
+
+
+# --------------------------------------------------------------------------
+# whole-program import discovery (Nuitka --follow-imports, simplified)
+# --------------------------------------------------------------------------
+@dataclass
+class ModuleMap:
+    modules: dict[str, Path] = field(default_factory=dict)  # dotted name -> file
+
+
+def _resolve_import(dotted: str, search_dirs: list[Path]) -> Path | None:
+    parts = dotted.split(".")
+    for base in search_dirs:
+        candidate = base.joinpath(*parts)
+        if candidate.with_suffix(".py").is_file():
+            return candidate.with_suffix(".py")
+        if (candidate / "__init__.py").is_file():
+            return candidate / "__init__.py"
+    return None
+
+
+def discover_modules(entry: Path, follow: bool = True) -> ModuleMap:
+    entry = entry.resolve()
+    stem = "pyforge_main" if entry.stem == "__main__" else _safe_module_name(entry.stem)
+    result = ModuleMap(modules={stem: entry})
+    if not follow:
+        return result
+    # entry named __main__.py still works: it is compiled under its safe
+    # alias inside the binary and re-labelled __main__ at startup (see build).
+    search_dirs = [entry.parent]
+    seen_files = {entry}
+    queue: list[tuple[str, Path]] = [(stem, entry)]
+    while queue:
+        dotted, path = queue.pop(0)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        package_parts = dotted.split(".")[:-1]
+        for node in ast.walk(tree):
+            targets: list[str] = []
+            if isinstance(node, ast.Import):
+                targets = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    base = package_parts[: len(package_parts) - node.level + 1] if node.level <= len(package_parts) else []
+                    root = ".".join(base + ([node.module] if node.module else []))
+                else:
+                    root = node.module or ""
+                targets = [root] if root else []
+                # `from pkg import submodule`
+                if root and node.module:
+                    targets += [f"{root}.{a.name}" for a in node.names]
+            for target in targets:
+                found = _resolve_import(target, search_dirs)
+                if found and found.resolve() not in seen_files:
+                    seen_files.add(found.resolve())
+                    mod_name = found.relative_to(entry.parent).with_suffix("").as_posix().replace("/", ".")
+                    if mod_name.endswith(".__init__"):
+                        mod_name = mod_name[: -len(".__init__")]
+                    mod_name = ".".join(_safe_module_name(p) for p in mod_name.split("."))
+                    result.modules[mod_name] = found
+                    queue.append((mod_name, found))
+    return result
+
+
+# --------------------------------------------------------------------------
+# core builders
+# --------------------------------------------------------------------------
+def _generate_sources(cfg: BuildConfig, modules: ModuleMap, src_dir: Path,
+                      log) -> tuple[dict[str, Path], dict, str]:
+    """Write typed .pyx files for every module. Returns (name->pyx, report bits, entry preview)."""
+    src_dir.mkdir(parents=True, exist_ok=True)
+    pyx_files: dict[str, Path] = {}
+    total_typed_fns = total_typed_locals = total_folded = 0
+    entry_preview = ""
+    entry_name = next(iter(modules.modules))
+    for dotted, path in modules.modules.items():
+        source = path.read_text(encoding="utf-8")
+        result = generate_pyx(
+            source,
+            aggressive=cfg.aggressive_types and not cfg.safe_types,
+            safe_types=cfg.safe_types,
+            boundscheck=cfg.boundscheck,
+        )
+        text = result.pyx_source
+        if dotted == entry_name and path.stem == "__main__":
+            # compiled under alias; restore __name__ after the directive
+            # comment lines but before any user code runs
+            text_lines = text.splitlines()
+            insert_at = 0
+            while insert_at < len(text_lines) and (
+                    not text_lines[insert_at].strip()
+                    or text_lines[insert_at].lstrip().startswith("#")):
+                insert_at += 1
+            text_lines.insert(insert_at, '__name__ = "__main__"')
+            text = "\n".join(text_lines) + "\n"
+        flat = dotted.replace(".", "__") + ".pyx"
+        pyx_path = src_dir / flat
+        pyx_path.write_text(text, encoding="utf-8")
+        pyx_files[dotted] = pyx_path
+        rep = result.report
+        total_typed_fns += rep["functions_converted_to_cpdef"]
+        total_typed_locals += rep["locals_typed"]
+        total_folded += rep["constants_folded"]
+        if dotted == entry_name:
+            entry_preview = "\n".join(text.splitlines()[:60])
+    log(f"Typed {total_typed_fns} function(s), {total_typed_locals} local(s); "
+        f"folded {total_folded} constant(s)")
+    report_bits = {
+        "typed_functions": total_typed_fns,
+        "typed_locals": total_typed_locals,
+        "constants_folded": total_folded,
+    }
+    return pyx_files, report_bits, entry_preview
+
+
+def _compile_c_to_object(c_file: Path, obj_file: Path, cfg: BuildConfig) -> None:
+    cmd = [_cc(), * _opt_flags(cfg), "-fPIC", *_python3_config("--cflags"),
+           "-c", str(c_file), "-o", str(obj_file)]
+    _run(cmd, what="C compilation")
+
+
+def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> tuple[Path, dict, str]:
+    """Build a plain (non-standalone) executable into work/'app'. Returns path."""
+    src_dir = work / "src"
+    pyx_files, report_bits, preview = _generate_sources(cfg, modules, src_dir, log)
+    entry_name = next(iter(modules.modules))
+    extra_names = [n for n in modules.modules if n != entry_name]
+
+    log("Generating C with Cython (--embed)" + (f" + {len(extra_names)} embedded module(s)" if extra_names else ""))
+    obj_dir = work / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    objects: list[Path] = []
+
+    # extra modules first (plain C files)
+    for dotted in extra_names:
+        flat = dotted.replace(".", "__")
+        c_file = obj_dir / f"{flat}.c"
+        _run([*_cython_cmd(), "-3", f"--module-name={dotted}", "-o", str(c_file),
+              str(pyx_files[dotted])], what=f"Cython({dotted})")
+        obj = obj_dir / f"{flat}.o"
+        _compile_c_to_object(c_file, obj, cfg)
+        objects.append(obj)
+
+    # entry with embedded main
+    entry_c = obj_dir / "entry_embed.c"
+    cmd = [*_cython_cmd(), "--embed", "-3", "-o", str(entry_c), str(pyx_files[entry_name])]
+    if extra_names:
+        cmd.insert(2, "--embed-modules=" + ",".join(extra_names))
+    _run(cmd, what="Cython embed")
+    entry_obj = obj_dir / "entry_embed.o"
+    _compile_c_to_object(entry_c, entry_obj, cfg)
+    objects.insert(0, entry_obj)
+
+    log("Linking executable against libpython")
+    out_bin = work / "app"
+    link_cmd = [_cc(), *[str(o) for o in objects], *_opt_flags(cfg),
+                *_python3_config("--ldflags", "--embed")]
+    if platform.system() == "Linux":
+        libdir = sysconfig.get_config_var("LIBDIR")
+        if libdir:
+            link_cmd.append(f"-Wl,-rpath,{libdir}")
+    elif platform.system() == "Darwin":
+        link_cmd.append("-Wl,-rpath,@loader_path/../lib")
+    link_cmd += ["-o", str(out_bin)]
+    _run(link_cmd, what="linking")
+    if cfg.strip and shutil.which("strip"):
+        _run([shutil.which("strip"), str(out_bin)], what="strip")
+    return out_bin, report_bits, preview
+
+
+def _build_module_at(cfg: BuildConfig, entry: Path, work: Path, log) -> tuple[Path, dict, str]:
+    modules = ModuleMap(modules={_safe_module_name(entry.stem): entry})
+    src_dir = work / "src"
+    pyx_files, report_bits, preview = _generate_sources(cfg, modules, src_dir, log)
+    stem = next(iter(modules.modules))
+    c_file = work / f"{stem}.c"
+    log("Generating C and building extension module")
+    _run([*_cython_cmd(), "-3", "-o", str(c_file), str(pyx_files[stem])], what="Cython")
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    out = work / f"{stem}{suffix}"
+    cmd = [_cc(), *_opt_flags(cfg), "-fPIC", "-shared",
+           *_python3_config("--cflags"), str(c_file), "-o", str(out)]
+    _run(cmd, what="C compilation")
+    return out, report_bits, preview
+
+
+# --------------------------------------------------------------------------
+# onefile packaging
+# --------------------------------------------------------------------------
+def _collect_stdlib_files(entry: Path) -> list[Path]:
+    from modulefinder import ModuleFinder
+
+    stdlib = Path(sysconfig.get_paths()["stdlib"]).resolve()
+    finder = ModuleFinder(path=[str(entry.resolve().parent), *sys.path])
+    try:
+        finder.run_script(str(entry.resolve()))
+    except Exception:
+        pass
+    files: set[Path] = set()
+    wanted_tops = set()
+    for name, mod in finder.modules.items():
+        wanted_tops.add(name.split(".")[0])
+        f = getattr(mod, "__file__", None)
+        if not f:
+            continue
+        p = Path(f).resolve()
+        if "__pycache__" in p.parts:
+            continue
+        try:
+            p.relative_to(stdlib)
+        except ValueError:
+            continue
+        if p.suffix in (".py", ".so", ".pyc"):
+            files.add(p)
+    # Modules/packages loaded dynamically by *name* at interpreter startup
+    # (codecs via encodings.*, site.py) are invisible to static following —
+    # always bundle them whole.
+    for top in ("encodings", "importlib"):
+        pkg = stdlib / top
+        if pkg.is_dir():
+            files.update(f.resolve() for f in pkg.rglob("*.py"))
+    if (stdlib / "site.py").is_file():
+        files.add((stdlib / "site.py").resolve())
+
+    # extension modules under lib-dynload that the finder may have missed
+    dynload = stdlib / "lib-dynload"
+    if dynload.is_dir():
+        for so in dynload.glob("*.so"):
+            stem = so.name.split(".")[0]
+            if stem in wanted_tops:
+                files.add(so.resolve())
+    return sorted(files)
+
+
+def _needed_libpython(binary: Path) -> str | None:
+    """The libpython soname the built binary actually links (Linux `ldd`)."""
+    if platform.system() != "Linux":
+        return None
+    ldd = shutil.which("ldd")
+    if not ldd:
+        return None
+    proc = subprocess.run([ldd, str(binary)], capture_output=True, text=True)
+    match = re.search(r"(libpython[^\s=>]+)", proc.stdout or "")
+    return match.group(1) if match else None
+
+
+def _libpython_paths(work_lib: Path, needed_soname: str | None = None) -> Path:
+    """Copy the build machine's libpython into the payload lib/ dir.
+
+    If the binary's DT_NEEDED soname is known, stage exactly that library
+    (resolving symlinks) under that name — and fail loudly if it is not the
+    running interpreter's libpython, instead of shipping a version-mismatched
+    payload that fails at interpreter startup on the target.
+    """
+    libdir = Path(sysconfig.get_config_var("LIBDIR") or "/usr/local/lib")
+    work_lib.mkdir(parents=True, exist_ok=True)
+    if needed_soname:
+        candidate = libdir / needed_soname
+        matches = [candidate] if candidate.exists() else sorted(libdir.glob(needed_soname + "*"))
+        if not matches:
+            raise BuildError(
+                f"linked binary needs {needed_soname}, but it was not found in {libdir} "
+                f"(running interpreter: Python {sys.version_info.major}.{sys.version_info.minor}, "
+                f"LDLIBRARY={sysconfig.get_config_var('LDLIBRARY')}). "
+                "This usually means headers/libs from a different Python were used at link time; "
+                "PyForge now derives flags via sysconfig — please report this if it persists.")
+        real = matches[0].resolve()
+        dest = work_lib / needed_soname
+        shutil.copy2(real, dest)
+        return dest
+    ldlib = sysconfig.get_config_var("LDLIBRARY") or "libpython3.13.so"
+    candidate = libdir / ldlib
+    real = candidate.resolve() if candidate.exists() else candidate
+    if not real.is_file():
+        # last resort: glob for any libpython in LIBDIR
+        matches = sorted(libdir.glob("libpython*.so*"))
+        real = next((m for m in matches if not m.is_symlink()), matches[0] if matches else real)
+    dest = work_lib / real.name
+    shutil.copy2(real, dest)
+    return dest
+
+
+def _build_onefile(cfg: BuildConfig, binary: Path, modules: ModuleMap,
+                   work: Path, log) -> tuple[Path, dict]:
+    if platform.system() == "Windows":
+        raise BuildError("--onefile shell bootstrap is POSIX-only for now; "
+                         "use --backend nuitka on Windows, or plain --mode binary")
+    log("Collecting runtime payload (libpython + imported stdlib modules)")
+    payload = work / "payload"
+    lib_dir = payload / "lib"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary, payload / "app")
+    (payload / "app").chmod(0o755)
+    needed = _needed_libpython(binary)
+    _libpython_paths(lib_dir, needed)
+
+    stdlib = Path(sysconfig.get_paths()["stdlib"]).resolve()
+    py_rel = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    stdlib_files = _collect_stdlib_files(cfg.entry)
+    for f in stdlib_files:
+        rel = f.relative_to(stdlib)
+        dest = payload / "lib" / py_rel / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, dest)
+
+    # local pure-Python modules as a safety net (compiled copies win at import)
+    local_py = payload / "local_modules"
+    local_py.mkdir(parents=True, exist_ok=True)
+    for path in set(modules.modules.values()):
+        shutil.copy2(path, local_py / path.name)
+
+    # PyForge itself, if the program uses @jit at runtime in binary mode
+    import pyforge as _pf_pkg
+    pf_dir = Path(_pf_pkg.__file__).resolve().parent
+    site_dest = payload / "lib" / py_rel / "site-packages" / "pyforge"
+    site_dest.mkdir(parents=True, exist_ok=True)
+    for f in pf_dir.glob("*.py"):
+        shutil.copy2(f, site_dest / f.name)
+
+    # user data files
+    for spec in cfg.data_files:
+        src_str, _, dest_str = spec.partition(":")
+        src = Path(src_str)
+        if not src.is_file():
+            raise BuildError(f"--data file not found: {src}")
+        dest = payload / "data" / (dest_str or src.name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+
+    log(f"Packing payload ({len(stdlib_files)} stdlib files + libpython + binary)")
+    tar_path = work / "payload.tar.gz"
+    with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar:
+        for item in sorted(payload.rglob("*")):
+            if item.is_file():
+                tar.add(item, arcname=str(item.relative_to(payload)))
+    payload_bytes = tar_path.read_bytes()
+    digest = hashlib.sha256(payload_bytes).hexdigest()[:16]
+
+    header_template = """#!/bin/sh
+# PyForge onefile standalone {version} -- payload id {digest}
+# Self-extracting: binary + libpython + imported stdlib modules below.
+APP_NAME="{app_name}"
+CACHE_ROOT="${{TMPDIR:-/tmp}}/pyforge-onefile"
+CACHE="$CACHE_ROOT/$APP_NAME-{digest}"
+if [ ! -x "$CACHE/app" ]; then
+  mkdir -p "$CACHE_ROOT"
+  TMP_EXTRACT="$CACHE_ROOT/.extract.$$"
+  rm -rf "$TMP_EXTRACT"
+  mkdir -p "$TMP_EXTRACT"
+  tail -n "+{offset}" "$0" | tar xz -C "$TMP_EXTRACT"
+  chmod +x "$TMP_EXTRACT/app" 2>/dev/null || true
+  rm -rf "$CACHE.new"
+  mv "$TMP_EXTRACT" "$CACHE.new"
+  mv "$CACHE.new" "$CACHE" 2>/dev/null || rm -rf "$CACHE.new"
+fi
+export LD_LIBRARY_PATH="$CACHE/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"
+export PYTHONHOME="$CACHE"
+export PYTHONPATH="$CACHE/lib/{py_rel}/lib-dynload:$CACHE/local_modules:$CACHE/lib/{py_rel}:$CACHE/lib/{py_rel}/site-packages${{PYTHONPATH:+:$PYTHONPATH}}"
+export PYFORGE_ONEFILE=1
+export PYFORGE_DATA_DIR="$CACHE/data"
+exec "$CACHE/app" "$@"
+# __PYFORGE_PAYLOAD_BELOW__
+"""
+    stem = _safe_module_name(cfg.entry.stem)
+    # offset = first payload line; line count is digit-independent, so a
+    # placeholder pass is exact.
+    probe = header_template.format(version=__version__, digest=digest, app_name=stem,
+                                   offset=0, py_rel=py_rel)
+    offset = len(probe.splitlines()) + 1
+    header = header_template.format(version=__version__, digest=digest, app_name=stem,
+                                    offset=offset, py_rel=py_rel)
+    assert len(header.splitlines()) == len(probe.splitlines())
+    out = work / "app_onefile"
+    out.write_bytes(header.encode() + payload_bytes)
+    out.chmod(0o755)
+    info = {
+        "onefile_payload_id": digest,
+        "onefile_payload_bytes": len(payload_bytes),
+        "onefile_stdlib_files": len(stdlib_files),
+    }
+    return out, info
+
+
+# --------------------------------------------------------------------------
+# Nuitka delegation backend (experimental, used only with --backend nuitka)
+# --------------------------------------------------------------------------
+def _build_with_nuitka(cfg: BuildConfig, work: Path, log) -> tuple[Path, dict, str]:
+    if not importlib_find("nuitka"):
+        raise BuildError("--backend nuitka needs Nuitka: pip install nuitka")
+    log("Delegating to Nuitka backend")
+    out_dir = work / "nuitka-out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-m", "nuitka", str(cfg.entry.resolve()),
+           f"--output-dir={out_dir}", "--assume-yes-for-downloads", "--quiet"]
+    if cfg.mode == "onefile":
+        cmd.append("--onefile")
+    if cfg.follow_imports:
+        cmd.append("--follow-imports")
+    if cfg.lto:
+        cmd.append("--lto=yes")
+    _run(cmd, what="Nuitka")
+    candidates = [p for p in out_dir.rglob("*")
+                  if p.is_file() and not p.suffix in (".py", ".c", ".h", ".const", ".so")]
+    if not candidates:
+        raise BuildError("Nuitka build produced no executable")
+    result = max(candidates, key=lambda p: p.stat().st_size)
+    result.chmod(0o755)
+    return result, {"backend": "nuitka"}, ""
+
+
+# --------------------------------------------------------------------------
+# public API
+# --------------------------------------------------------------------------
+def build(cfg: BuildConfig, log=None) -> BuildResult:
+    log = log or (lambda _msg: None)
+    started = time.perf_counter()
+    entry = cfg.entry.resolve()
+    if not entry.is_file():
+        raise BuildError(f"entry file not found: {entry}")
+    if entry.suffix != ".py":
+        raise BuildError(f"entry must be a .py file: {entry}")
+    if cfg.mode not in ("binary", "onefile", "module"):
+        raise BuildError(f"unknown mode: {cfg.mode}")
+    if cfg.backend == "nuitka" and cfg.mode == "module":
+        raise BuildError("--backend nuitka does not support --mode module here; use the Cython backend")
+
+    work = cfg.work_dir or (entry.parent / "build" / "pyforge" / f"{_safe_module_name(entry.stem)}-{cfg.mode}")
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        extra_info: dict = {}
+        preview = ""
+        if cfg.backend == "nuitka":
+            built, extra_info, preview = _build_with_nuitka(cfg, work, log)
+            modules_map: ModuleMap | None = None
+        elif cfg.mode == "module":
+            built, report_bits, preview = _build_module_at(cfg, entry, work, log)
+            extra_info = report_bits
+            modules_map = ModuleMap(modules={_safe_module_name(entry.stem): entry})
+        else:
+            log("Discovering local imports (whole-program)" if cfg.follow_imports
+                else "Using entry module only (--no-follow-imports)")
+            modules_map = discover_modules(entry, follow=cfg.follow_imports)
+            for dotted in modules_map.modules:
+                log(f"  module: {dotted}")
+            built, report_bits, preview = _build_binary_at(cfg, modules_map, work, log)
+            extra_info = report_bits
+            if cfg.mode == "onefile":
+                built, onefile_info = _build_onefile(cfg, built, modules_map, work, log)
+                extra_info.update(onefile_info)
+
+        # place output
+        output = cfg.output
+        if output is None:
+            output = Path.cwd() / "dist" / _default_output_name(entry, cfg.mode)
+        elif output.is_dir() or str(output).endswith(("/", os.sep)):
+            output = output / _default_output_name(entry, cfg.mode)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built, output)
+        if cfg.mode != "module":
+            output.chmod(0o755)
+
+        try:
+            import Cython
+            cython_version = Cython.__version__
+        except Exception:
+            cython_version = "unknown"
+        report = {
+            "tool": "PyForge",
+            "version": __version__,
+            "entry": str(entry),
+            "mode": cfg.mode,
+            "backend": cfg.backend,
+            "python": sys.version.split()[0],
+            "cython": cython_version,
+            "platform": platform.platform(),
+            "modules": sorted(modules_map.modules) if modules_map else [],
+            "output": str(output.resolve()),
+            "size_bytes": output.stat().st_size,
+            "build_seconds": round(time.perf_counter() - started, 2),
+            **extra_info,
+        }
+        return BuildResult(output=output, mode=cfg.mode, size_bytes=report["size_bytes"],
+                           build_seconds=report["build_seconds"], report=report,
+                           pyx_preview=preview)
+    finally:
+        if not cfg.keep_build and cfg.work_dir is None:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def _default_output_name(entry: Path, mode: str) -> str:
+    if entry.stem == "__main__":
+        stem = _safe_module_name(entry.resolve().parent.name) or "app"
+    else:
+        stem = _safe_module_name(entry.stem)
+    if mode == "module":
+        return stem + (sysconfig.get_config_var("EXT_SUFFIX") or ".so")
+    return stem
+
+
+def build_module_to(entry: Path, output: Path, *, aggressive: bool = True,
+                    boundscheck: bool = False) -> BuildResult:
+    """Convenience: compile a single .py file to an importable extension."""
+    cfg = BuildConfig(entry=entry, output=output, mode="module",
+                      aggressive_types=aggressive, boundscheck=boundscheck,
+                      keep_build=True,
+                      work_dir=output.parent / ".pyforge-build" / entry.stem)
+    return build(cfg)
