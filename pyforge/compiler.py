@@ -32,8 +32,7 @@ import sysconfig
 import tarfile
 import time
 from dataclasses import dataclass, field
-from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import __version__
 from .codegen import generate_pyx
@@ -77,9 +76,18 @@ class BuildResult:
 # --------------------------------------------------------------------------
 # small helpers
 # --------------------------------------------------------------------------
+# Upper bound for any single external tool (cython, cc, ld, nuitka, ...). A hung
+# tool must not hang PyForge forever; override with PYFORGE_TOOL_TIMEOUT (seconds).
+TOOL_TIMEOUT = float(os.environ.get("PYFORGE_TOOL_TIMEOUT", "1800"))
+
+
 def _run(cmd: list[str], cwd: Path | None = None, what: str = "command") -> str:
-    proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None,
-                          capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None,
+                              capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise BuildError(f"{what} timed out after {TOOL_TIMEOUT:.0f}s: "
+                         f"{' '.join(map(shlex.quote, cmd))}") from exc
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
         raise BuildError(f"{what} failed: {' '.join(map(shlex.quote, cmd))}\n{tail}")
@@ -342,6 +350,54 @@ def _build_module_at(cfg: BuildConfig, entry: Path, work: Path, log) -> tuple[Pa
 # --------------------------------------------------------------------------
 # onefile packaging
 # --------------------------------------------------------------------------
+def _is_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _site_roots() -> list[Path]:
+    """Installed-package directories of the running interpreter (excluding PyForge)."""
+    roots: set[Path] = set()
+    for key in ("purelib", "platlib"):
+        value = sysconfig.get_paths().get(key)
+        if value and Path(value).is_dir():
+            roots.add(Path(value).resolve())
+    return sorted(roots)
+
+
+def _collect_runtime_files(entry: Path) -> list[tuple[Path, Path]]:
+    """Files the program needs at runtime, as (source, path-under-lib/pythonX.Y).
+
+    Stdlib files keep their stdlib-relative layout. Third-party files installed
+    in site-packages are placed under `site-packages/` in the payload, which the
+    onefile launcher already puts on PYTHONPATH.
+    """
+    pairs = _collect_stdlib_files(entry)
+    site_roots = _site_roots()
+    own_pkg = Path(__file__).resolve().parent
+    stdlib = Path(sysconfig.get_paths()["stdlib"]).resolve()
+    out: list[tuple[Path, Path]] = []
+    for f in pairs:
+        try:
+            out.append((f, f.relative_to(stdlib)))
+            continue
+        except ValueError:
+            pass
+        for root in site_roots:
+            try:
+                rel = f.relative_to(root)
+            except ValueError:
+                continue
+            if rel.parts and rel.parts[0] == own_pkg.name:
+                break  # PyForge itself is copied separately
+            out.append((f, Path("site-packages") / rel))
+            break
+    return out
+
+
 def _collect_stdlib_files(entry: Path) -> list[Path]:
     from modulefinder import ModuleFinder
 
@@ -361,9 +417,8 @@ def _collect_stdlib_files(entry: Path) -> list[Path]:
         p = Path(f).resolve()
         if "__pycache__" in p.parts:
             continue
-        try:
-            p.relative_to(stdlib)
-        except ValueError:
+        # keep stdlib files, and third-party files installed in site-packages
+        if not any(_is_under(p, root) for root in [stdlib, *_site_roots()]):
             continue
         if p.suffix in (".py", ".so", ".pyc"):
             files.add(p)
@@ -435,6 +490,15 @@ def _libpython_paths(work_lib: Path, needed_soname: str | None = None) -> Path:
     return dest
 
 
+def _safe_data_dest(src: Path, dest_str: str) -> Path:
+    """Relative destination under the program's data dir; refuses escapes."""
+    rel = PurePosixPath(dest_str.replace("\\", "/") if dest_str else src.name)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] == "":
+        raise BuildError("--data destination must be a relative path inside the "
+                         f"program's data dir, got: {dest_str!r}")
+    return Path(*rel.parts)
+
+
 def _build_onefile(cfg: BuildConfig, binary: Path, modules: ModuleMap,
                    work: Path, log) -> tuple[Path, dict]:
     if platform.system() == "Windows":
@@ -449,14 +513,13 @@ def _build_onefile(cfg: BuildConfig, binary: Path, modules: ModuleMap,
     needed = _needed_libpython(binary)
     _libpython_paths(lib_dir, needed)
 
-    stdlib = Path(sysconfig.get_paths()["stdlib"]).resolve()
     py_rel = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    stdlib_files = _collect_stdlib_files(cfg.entry)
-    for f in stdlib_files:
-        rel = f.relative_to(stdlib)
+    runtime_files = _collect_runtime_files(cfg.entry)
+    stdlib_files = [src for src, _ in runtime_files]
+    for src, rel in runtime_files:
         dest = payload / "lib" / py_rel / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(f, dest)
+        shutil.copy2(src, dest)
 
     # local pure-Python modules as a safety net (compiled copies win at import)
     local_py = payload / "local_modules"
@@ -478,7 +541,7 @@ def _build_onefile(cfg: BuildConfig, binary: Path, modules: ModuleMap,
         src = Path(src_str)
         if not src.is_file():
             raise BuildError(f"--data file not found: {src}")
-        dest = payload / "data" / (dest_str or src.name)
+        dest = payload / "data" / _safe_data_dest(src, dest_str)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)
 
@@ -576,8 +639,27 @@ def build(cfg: BuildConfig, log=None) -> BuildResult:
         raise BuildError(f"entry must be a .py file: {entry}")
     if cfg.mode not in ("binary", "onefile", "module"):
         raise BuildError(f"unknown mode: {cfg.mode}")
-    if cfg.backend == "nuitka" and cfg.mode == "module":
-        raise BuildError("--backend nuitka does not support --mode module here; use the Cython backend")
+    if cfg.backend == "nuitka":
+        # The Nuitka backend only honours a subset of PyForge's options. Fail
+        # on the rest instead of silently producing a build that ignores them.
+        unsupported = []
+        if cfg.mode == "module":
+            unsupported.append("--mode module")
+        if cfg.safe_types or not cfg.aggressive_types:
+            unsupported.append("--no-type / --safe-types / --safe")
+        if cfg.boundscheck:
+            unsupported.append("--boundscheck")
+        if cfg.fastmath:
+            unsupported.append("--fastmath")
+        if cfg.native:
+            unsupported.append("--native")
+        if cfg.strip:
+            unsupported.append("--strip")
+        if cfg.data_files:
+            unsupported.append("--data")
+        if unsupported:
+            raise BuildError("--backend nuitka does not support: " + ", ".join(unsupported)
+                             + " (use the default cython backend for these)")
 
     work = cfg.work_dir or (entry.parent / "build" / "pyforge" / f"{_safe_module_name(entry.stem)}-{cfg.mode}")
     work.mkdir(parents=True, exist_ok=True)
@@ -649,6 +731,8 @@ def _default_output_name(entry: Path, mode: str) -> str:
         stem = _safe_module_name(entry.stem)
     if mode == "module":
         return stem + (sysconfig.get_config_var("EXT_SUFFIX") or ".so")
+    if platform.system() == "Windows" and not stem.lower().endswith(".exe"):
+        return stem + ".exe"
     return stem
 
 

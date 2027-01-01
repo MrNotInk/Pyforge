@@ -4,21 +4,53 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyforge"
-version = "0.1.1"
-description = "PyForge — JIT + Typed Cython + Nuitka-style AOT compiler for Python, as one fancy CLI"
+dynamic = ["version"]
+description = "PyForge: JIT and ahead-of-time compiler for Python, built on typed Cython"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "PyForge" }]
 keywords = ["python", "compiler", "cython", "jit", "nuitka", "aot"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Cython",
+    "Topic :: Software Development :: Compilers",
+    "Typing :: Typed",
+]
 dependencies = [
     "Cython>=3.0",
     "rich>=13",
 ]
 
+[project.optional-dependencies]
+dev = ["hatchling", "pyflakes"]
+
 [project.scripts]
 pyforge = "pyforge.cli:main"
 forge = "pyforge.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/MrNotInk/Pyforge"
+Repository = "https://github.com/MrNotInk/Pyforge"
+Issues = "https://github.com/MrNotInk/Pyforge/issues"
+
+[tool.hatch.version]
+path = "pyforge/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["pyforge"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/pyforge", "/tests", "/examples", "/scripts", "/README.md", "/LICENSE", "/pyproject.toml", "/demo.sh"]

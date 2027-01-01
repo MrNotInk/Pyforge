@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Build and packaging output
+build/
+dist/
+*.so
+*.c
+*.o
+
+# PyForge intermediate output
+.pyforge-build/
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

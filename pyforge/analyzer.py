@@ -120,6 +120,10 @@ def expr_type(node: ast.AST | None, env: dict[str, str]) -> str | None:
         return _unify(expr_type(node.body, env), expr_type(node.orelse, env))
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         fname = node.func.id
+        # Return types of annotated module-level functions (interprocedural).
+        # Stored under "()name" so they never collide with variable names.
+        if ("()" + fname) in env:
+            return env["()" + fname]
         return {"int": "int", "float": "double", "len": "long", "range": "long"}.get(fname)
     return None
 
@@ -235,6 +239,18 @@ def analyze(source: str) -> Analysis:
 
     func_nodes = [n for n in ast.walk(tree)
                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
+    # Interprocedural typing: a call to a module-level function whose return
+    # annotation is a C-convertible type yields that type in the caller.
+    # Only explicit annotations are used (no cross-function fixpoint), and a
+    # name rebound inside the caller is not treated as the function.
+    annotated_returns: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and not node.decorator_list:
+            ret = annotation_to_c_type(node.returns)
+            if ret in C_TYPES:
+                annotated_returns[node.name] = ret
+
     for fn in sorted(func_nodes, key=lambda n: n.lineno):
         pos_args = list(getattr(fn.args, "posonlyargs", [])) + list(fn.args.args)
         params = [a.arg for a in pos_args]
@@ -274,6 +290,12 @@ def analyze(source: str) -> Analysis:
                 arg_types.setdefault(sub.right.id, "int")
 
         env = dict(arg_types)
+        rebound = {a.arg for a in fn.args.args + fn.args.posonlyargs + fn.args.kwonlyargs}
+        rebound |= {n.id for n in ast.walk(fn)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        for callee, ret in annotated_returns.items():
+            if callee not in rebound and callee != fn.name:
+                env["()" + callee] = ret
         assigned: set[str] = set()
         annotated_locals: dict[str, str] = {}
         returns: list[str | None] = []
