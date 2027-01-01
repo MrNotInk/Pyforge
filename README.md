@@ -64,7 +64,7 @@ single-file executable, or an importable extension module from ordinary Python s
 - **Nuitka** — optional, only for `--backend nuitka` and `pyforge bench --nuitka`
 
 Run `pyforge doctor` to check all of the above. The `--onefile` mode is currently
-POSIX-only (Linux and macOS); plain binary and module modes require a working compiler
+POSIX-only (Linux); plain binary and module modes require a working compiler
 toolchain for the target platform.
 
 ---
@@ -384,7 +384,7 @@ examples/         fib.py, app.py (+ helper_local.py), mandelbrot.py,
                   jit_demo.py, optimized_counter.py, print_throttle.py
 tests/            unittest suites: test_pyforge.py (smoke, end-to-end) and
                   test_hardening.py (JIT, inference, packaging helpers)
-.github/workflows/ci.yml  lint, tests on Linux/macOS, and wheel build
+.github/workflows/ci.yml  lint, tests on Linux, and wheel build
 scripts/          preflight.py — environment and build-backend sanity checks
 demo.sh           end-to-end tour of all compilation modes
 ```
@@ -416,7 +416,7 @@ build, JIT correctness and decorator handling, argument validation, `--data` pat
 and a regression test ensuring compiler flags come from the running interpreter rather than
 a foreign `python3-config` on `PATH`. The end-to-end tests need a working C toolchain with
 `Python.h`; `pyforge doctor` reports whether those are present. CI runs the suite on Linux
-and macOS across several Python versions.
+across several Python versions.
 
 ---
 
