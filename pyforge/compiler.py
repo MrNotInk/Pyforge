@@ -336,8 +336,9 @@ def _embedded_registration_code(names: list[str]) -> str:
 
     Built-in modules are found through the import table by name. Whether the import
     system consults that table for a submodule depends on the Python version, so the
-    modules are registered in sys.modules directly with _imp.create_builtin (the same
-    call the built-in importer uses). Parents are registered before children.
+    modules are created and initialised directly with _imp.create_builtin and
+    _imp.exec_builtin (the two steps the built-in importer performs), then placed in
+    sys.modules. Parents are registered before children.
     """
     ordered = sorted(names, key=lambda n: (n.count("."), n))
     return (
@@ -348,6 +349,7 @@ def _embedded_registration_code(names: list[str]) -> str:
         "    if _pf_name in _pf_sys.modules:\n"
         "        continue\n"
         "    _pf_mod = _pf_imp.create_builtin(_pf_ns(name=_pf_name))\n"
+        "    _pf_imp.exec_builtin(_pf_mod)\n"
         "    _pf_sys.modules[_pf_name] = _pf_mod\n"
         "    if '.' in _pf_name:\n"
         "        _pf_parent, _pf_child = _pf_name.rsplit('.', 1)\n"

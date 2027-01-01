@@ -281,11 +281,12 @@ class TestEmbeddedDottedModules(unittest.TestCase):
             import sys, types
             fake = types.ModuleType("_imp")
             def create_builtin(spec):
-                m = types.ModuleType(spec.name)
-                if spec.name == "greet.cli":
+                return types.ModuleType(spec.name)   # created, body not yet run
+            def exec_builtin(m):
+                if m.__name__ == "greet.cli":          # body runs here, as in CPython
                     m.main = lambda: "ran"
-                return m
             fake.create_builtin = create_builtin
+            fake.exec_builtin = exec_builtin
             sys.modules["_imp"] = fake
             """) + code + textwrap.dedent("""\
             from greet.cli import main
