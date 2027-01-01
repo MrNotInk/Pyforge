@@ -126,7 +126,8 @@ pyforge compile examples/app.py --onefile
 ```
 
 The binary plus everything it needs at runtime — `libpython`, only the standard-library
-modules the program actually imports, the compiled modules, and any `--data` files — is
+and installed third-party modules the program actually imports, the compiled modules, and
+any `--data` files — is
 packed into a single self-extracting file. On first run the payload is extracted to
 `$TMPDIR/pyforge-onefile/<name>-<id>` and reused on later runs. As with Nuitka onefile,
 the target must share the build machine's OS, architecture, and libc.
@@ -242,7 +243,7 @@ pyforge compile app.py [-o OUT]
 | `-o`, `--output` | Output path (default `./dist/<name>`). |
 | `--mode` | `binary` (default), `onefile`, or `module`. |
 | `--onefile`, `--standalone` | Shorthand for `--mode onefile`. |
-| `--backend` | `cython` (default) or `nuitka` (experimental delegation). |
+| `--backend` | `cython` (default) or `nuitka` (experimental delegation). The Nuitka backend rejects options it cannot honour (see [Limitations](#limitations)). |
 | `--no-type` | Plain Cython; no automatic typing. |
 | `--safe-types` | Trust only explicit annotations; no inference from usage. |
 | `--safe` | Keep bounds and wraparound checks enabled. |
@@ -251,7 +252,7 @@ pyforge compile app.py [-o OUT]
 | `--fastmath` | Compile with `-ffast-math`. |
 | `--native` | Compile with `-march=native` (not portable). |
 | `--strip` | Strip the output binary. |
-| `--data` | Bundle an extra file (repeatable); available via `PYFORGE_DATA_DIR` in onefile mode. |
+| `--data` | Bundle an extra file (repeatable); available via `PYFORGE_DATA_DIR` in onefile mode. The destination must be a relative path; `..` and absolute paths are rejected. |
 | `--keep-build` | Keep intermediate build files under `build/pyforge/`. |
 | `--report [FILE]` | Write a JSON build report (default `pyforge-report.json`). |
 | `-v`, `--verbose` | Show a preview of the generated Cython source. |
@@ -311,10 +312,12 @@ actually running PyForge — never from whatever `python3-config` happens to be 
 `PATH`. This avoids the classic failure where a binary is linked against one Python's
 `libpython` while staging another Python's standard library.
 
-For onefile builds, PyForge discovers the standard-library modules the program imports
-(using `modulefinder`, in the same spirit as Nuitka's freezer) and bundles only those,
-plus the interpreter startup modules that static analysis cannot see (`encodings`,
-`importlib`, `site`). The generated shell header sets `PYTHONHOME`, `PYTHONPATH`,
+For onefile builds, PyForge discovers the modules the program imports (using `modulefinder`,
+in the same spirit as Nuitka's freezer) and bundles only those: standard-library modules, and
+third-party packages installed in the build interpreter's `site-packages`, which are placed
+where the launcher expects them. Interpreter startup modules that static analysis cannot see
+(`encodings`, `importlib`, `site`) are always included. Third-party packages with compiled
+extensions are copied as-is and must be compatible with the target system. The generated shell header sets `PYTHONHOME`, `PYTHONPATH`,
 `LD_LIBRARY_PATH`, and `PYFORGE_DATA_DIR` before executing the embedded binary.
 
 ---
@@ -379,7 +382,9 @@ pyforge/
   bench.py        CPython vs JIT vs binary vs Nuitka benchmarks
 examples/         fib.py, app.py (+ helper_local.py), mandelbrot.py,
                   jit_demo.py, optimized_counter.py, print_throttle.py
-tests/            unittest smoke tests (analyzer → codegen → binary → JIT)
+tests/            unittest suites: test_pyforge.py (smoke, end-to-end) and
+                  test_hardening.py (JIT, inference, packaging helpers)
+.github/workflows/ci.yml  lint, tests on Linux/macOS, and wheel build
 scripts/          preflight.py — environment and build-backend sanity checks
 demo.sh           end-to-end tour of all compilation modes
 ```
@@ -405,9 +410,13 @@ Install the project in editable mode for development:
 pip install -e .
 ```
 
-The test suite covers constant folding, type inference, code generation, an end-to-end
-binary build, JIT correctness, and a regression test ensuring compiler flags come from
-the running interpreter rather than a foreign `python3-config` on `PATH`.
+The test suites cover constant folding, type inference (including calls to annotated
+functions), code generation, Cython translation of generated code, an end-to-end binary
+build, JIT correctness and decorator handling, argument validation, `--data` path safety,
+and a regression test ensuring compiler flags come from the running interpreter rather than
+a foreign `python3-config` on `PATH`. The end-to-end tests need a working C toolchain with
+`Python.h`; `pyforge doctor` reports whether those are present. CI runs the suite on Linux
+and macOS across several Python versions.
 
 ---
 
@@ -417,13 +426,23 @@ the running interpreter rather than a foreign `python3-config` on `PATH`.
   implementation of these ideas. For large-scale distribution of standalone binaries,
   Nuitka is the more mature and battle-tested option.
 - **Onefile is POSIX-only.** The self-extracting shell bootstrap does not run on Windows.
+  Windows binaries get an `.exe` suffix, but Windows builds are otherwise untested.
+- **Onefile extraction is not lock-protected.** Concurrent first runs of the same onefile
+  binary each extract to a temporary directory and then race to rename it into place.
+  The payload is digest-named, so the result is safe, but the work is repeated.
 - **No cross-compilation.** Binaries and onefile executables target the build machine's
   OS, architecture, and libc.
 - **JIT coverage is intentionally narrow.** Functions that cannot be typed safely run as
   plain Python; the decorator never raises because of an unsupported construct.
 - **Inferred integers use C semantics.** See [Type inference and safety](#type-inference-and-safety).
-- **Nuitka backend is experimental.** It delegates to a locally installed Nuitka and does
-  not support `--mode module`.
+- **Nuitka backend is experimental.** It delegates to a locally installed Nuitka. It
+  rejects `--mode module`, `--fastmath`, `--native`, `--strip`, `--data`, `--boundscheck`,
+  and `--no-type` / `--safe-types` / `--safe` with an error rather than ignoring them.
+- **Typing does not cross module boundaries.** Return types are used only for calls to
+  annotated functions defined in the same file, and only for module-level functions.
+- **JIT does not compile methods, closures, async functions, or functions with other
+  decorators.** Those run as plain Python. A `@jit` function with a foreign decorator
+  (such as `@staticmethod` or `@lru_cache`) is not compiled, so its behaviour is preserved.
 
 ---
 

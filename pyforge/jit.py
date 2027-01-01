@@ -54,20 +54,37 @@ def cache_dir() -> Path:
     return Path.home() / ".cache" / "pyforge" / "jit"
 
 
+def _is_jit_decorator(node: ast.expr) -> bool:
+    """True for `@jit`, `@jit(...)`, `@pyforge.jit` and `@pyforge.jit(...)`."""
+    target = node.func if isinstance(node, ast.Call) else node
+    if isinstance(target, ast.Name):
+        return target.id == "jit"
+    if isinstance(target, ast.Attribute):
+        return target.attr == "jit"
+    return False
+
+
 def _strip_decorators(source: str) -> str:
-    lines = source.splitlines()
-    idx = 0
-    while idx < len(lines):
-        stripped = lines[idx].lstrip()
-        if stripped.startswith("@"):
-            depth = stripped.count("(") - stripped.count(")")
-            idx += 1
-            while depth > 0 and idx < len(lines):
-                depth += lines[idx].count("(") - lines[idx].count(")")
-                idx += 1
-            continue
-        break
-    return "\n".join(lines[idx:])
+    """Return the function definition starting at its `def` line.
+
+    Only `@jit` decorators are removed. Any other decorator changes what the
+    callable does (e.g. `@staticmethod`, `@lru_cache`, custom wrappers), so
+    compiling the bare body would silently drop that behaviour; those cases
+    raise `_Unsupported` so the caller falls back to plain Python.
+    """
+    tree = ast.parse(textwrap.dedent(source))
+    fn_node = next((n for n in tree.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    if fn_node is None:
+        raise _Unsupported("not a function definition")
+    for dec in fn_node.decorator_list:
+        if not _is_jit_decorator(dec):
+            raise _Unsupported(
+                f"decorator '{ast.unparse(dec)}' changes the function's behaviour; "
+                "only @jit may be combined with JIT compilation")
+    lines = textwrap.dedent(source).splitlines()
+    # In Python 3.8+ fn_node.lineno points at the `def` line (not the decorators).
+    return "\n".join(lines[fn_node.lineno - 1:])
 
 
 class _Unsupported(Exception):
@@ -220,10 +237,14 @@ class JitFunction:
         self.__name__ = getattr(func, "__name__", "jit")
         self.__doc__ = getattr(func, "__doc__", None)
         self.__wrapped__ = func
+        try:
+            self._signature = inspect.signature(func)
+        except (TypeError, ValueError):
+            self._signature = None
 
     def _compile(self):
         source = inspect.getsource(self._func)
-        clean = textwrap.dedent(_strip_decorators(source))
+        clean = _strip_decorators(source)
         module_source_plain = _build_module_source(self._func, clean)
         result = generate_pyx(module_source_plain, aggressive=self._aggressive,
                               boundscheck=False)
@@ -246,11 +267,22 @@ class JitFunction:
                         _STATS["fallbacks"] += 1
                         _log(f"{self.__name__}: JIT unavailable ({exc}); using Python")
         if self._compiled is not None:
+            # Validate the call against the real signature first. A bad call
+            # must raise the same error Python would, not be masked by the
+            # compiled code (and never executed twice).
+            try:
+                if self._signature is not None:
+                    self._signature.bind(*args, **kwargs)
+            except TypeError:
+                _STATS["python_calls"] += 1
+                return self._func(*args, **kwargs)
             try:
                 result = self._compiled(*args, **kwargs)
                 _STATS["jit_calls"] += 1
                 return result
             except TypeError:
+                # Typed Cython rejected an argument type (e.g. str for int).
+                # Python produces the authoritative result for this call.
                 _STATS["fallbacks"] += 1
                 _log(f"{self.__name__}: typed call rejected args, falling back to Python")
                 _STATS["python_calls"] += 1

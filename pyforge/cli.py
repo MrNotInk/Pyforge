@@ -135,7 +135,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
-    from .bench import WORKLOADS, benchmark, speedup
+    from .bench import benchmark, speedup
 
     if not args.quiet:
         ui.banner()
@@ -200,8 +200,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         cython_ver = Cython.__version__
     except Exception:
         cython_ver = ""
-    check("Cython", bool(cython_ver) or bool(cython_exe),
-          f"v{cython_ver}" if cython_ver else (cython_exe or "NOT FOUND — pip install Cython"))
+    cython_major = int(cython_ver.split(".")[0]) if cython_ver[:1].isdigit() else 0
+    check("Cython >= 3", cython_major >= 3 or (not cython_ver and bool(cython_exe)),
+          f"v{cython_ver}" if cython_ver else (cython_exe or "NOT FOUND — pip install 'Cython>=3'"))
     # libpython embed-linkability of the *running* interpreter (sysconfig),
     # not whatever python3-config happens to be first on PATH.
     ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
