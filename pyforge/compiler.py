@@ -321,6 +321,22 @@ def _rename_init_symbol(c_text: str, old: str, new: str) -> str:
     return re.sub(r"PyInit_" + re.escape(old) + r"(?!\w)", "PyInit_" + new, c_text)
 
 
+def _mark_embedded_package(pyx: Path) -> None:
+    """Give an embedded package's __init__ a __path__.
+
+    Python only imports `pkg.sub` when `pkg` has a __path__ attribute. A package
+    compiled as a plain extension module gets one from the import system; a built-in
+    module (embedded in a tool binary) does not, so it is added here. The line goes
+    after the leading Cython directive comments so those keep their effect.
+    """
+    lines = pyx.read_text(encoding="utf-8").splitlines()
+    at = 0
+    while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith("#")):
+        at += 1
+    lines.insert(at, "__path__ = []")
+    pyx.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> tuple[Path, dict, str]:
     """Build a plain (non-standalone) executable into work/'app'. Returns path."""
     src_dir = work / "src"
@@ -336,6 +352,8 @@ def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> t
     # extra modules first (plain C files)
     for dotted in extra_names:
         flat = dotted.replace(".", "__")
+        if modules.modules[dotted].name == "__init__.py":
+            _mark_embedded_package(pyx_files[dotted])
         c_file = obj_dir / f"{flat}.c"
         _run([*_cython_cmd(), "-3", f"--module-name={dotted}", "-o", str(c_file),
               str(pyx_files[dotted])], what=f"Cython({dotted})")
