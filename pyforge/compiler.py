@@ -332,33 +332,35 @@ def _insert_after_directives(pyx: Path, code: str) -> None:
 
 
 def _embedded_registration_code(names: list[str]) -> str:
-    """Python that registers embedded (built-in) submodules before any user import.
+    """Python that makes embedded (built-in) submodules importable before any user import.
 
-    Built-in modules are found through the import table by name. Whether the import
-    system consults that table for a submodule depends on the Python version, so the
-    modules are created with _imp.create_builtin and registered first; their bodies are
-    then run with _imp.exec_builtin (the two steps the built-in importer performs).
-    Running bodies only after every module is registered lets sibling imports resolve.
+    Whether the built-in importer finds a dotted name depends on the Python version.
+    A meta-path finder that only claims the embedded names works the same everywhere:
+    each module is created and its body run by _imp.create_builtin / _imp.exec_builtin
+    when it is first imported, as CPython does for built-ins. Bodies therefore run in
+    import order, so a sibling import inside a body resolves.
     """
-    ordered = sorted(names, key=lambda n: (n.count("."), n))
+    parts = [n.split(".")[:i] for n in names for i in range(1, len(n.split(".")))]
+    packages = sorted({".".join(p) for p in parts})   # names that have embedded children
     return (
         "import sys as _pf_sys\n"
         "import _imp as _pf_imp\n"
-        "from types import SimpleNamespace as _pf_ns\n"
-        f"_pf_names = {tuple(ordered)!r}\n"
-        "_pf_created = []\n"
-        "for _pf_name in _pf_names:\n"
-        "    if _pf_name in _pf_sys.modules:\n"
-        "        continue\n"
-        "    _pf_mod = _pf_imp.create_builtin(_pf_ns(name=_pf_name))\n"
-        "    _pf_sys.modules[_pf_name] = _pf_mod\n"
-        "    if '.' in _pf_name:\n"
-        "        _pf_parent, _pf_child = _pf_name.rsplit('.', 1)\n"
-        "        setattr(_pf_sys.modules[_pf_parent], _pf_child, _pf_mod)\n"
-        "    _pf_created.append(_pf_mod)\n"
-        "# all modules exist before any body runs, so sibling imports resolve\n"
-        "for _pf_mod in _pf_created:\n"
-        "    _pf_imp.exec_builtin(_pf_mod)\n"
+        "import importlib.machinery as _pf_machinery\n"
+        f"_pf_names = frozenset({tuple(sorted(names))!r})\n"
+        f"_pf_packages = frozenset({tuple(packages)!r})\n"
+        "class _PFLoader:\n"
+        "    def create_module(self, spec):\n"
+        "        return _pf_imp.create_builtin(spec)\n"
+        "    def exec_module(self, module):\n"
+        "        _pf_imp.exec_builtin(module)\n"
+        "class _PFFinder:\n"
+        "    @classmethod\n"
+        "    def find_spec(cls, fullname, path=None, target=None):\n"
+        "        if fullname in _pf_names:\n"
+        "            return _pf_machinery.ModuleSpec(fullname, _PFLoader(), origin='built-in',"
+        "                is_package=fullname in _pf_packages)\n"
+        "        return None\n"
+        "_pf_sys.meta_path.insert(0, _PFFinder)\n"
         "\n"
     )
 
