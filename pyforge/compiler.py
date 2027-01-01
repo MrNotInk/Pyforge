@@ -30,8 +30,12 @@ import subprocess
 import sys
 import sysconfig
 import tarfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from functools import partial
+from typing import Callable
 from pathlib import Path, PurePosixPath
 
 from . import __version__
@@ -302,10 +306,139 @@ def _generate_sources(cfg: BuildConfig, modules: ModuleMap, src_dir: Path,
     return pyx_files, report_bits, entry_preview
 
 
-def _compile_c_to_object(c_file: Path, obj_file: Path, cfg: BuildConfig) -> None:
-    cmd = [_cc(), * _opt_flags(cfg), "-fPIC", *_python3_config("--cflags"),
-           "-c", str(c_file), "-o", str(obj_file)]
-    _run(cmd, what="C compilation")
+# --------------------------------------------------------------------------
+# build cache and parallel jobs
+#
+# Cython output and compiled objects are stored under a content key: a hash of
+# every input that can change the result. An unchanged module is reused on the
+# next build instead of being translated and compiled again. Set
+# PYFORGE_NO_CACHE=1 to disable it, and PYFORGE_CACHE=<dir> to move it.
+# --------------------------------------------------------------------------
+
+def _cache_enabled() -> bool:
+    return os.environ.get("PYFORGE_NO_CACHE", "").strip().lower() not in ("1", "true", "yes")
+
+
+def _cache_root() -> Path:
+    env = os.environ.get("PYFORGE_CACHE")
+    if env:
+        return Path(env)
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "pyforge"
+
+
+def _cache_key(*parts: object) -> str:
+    h = hashlib.sha256()
+    for part in parts:
+        data = part if isinstance(part, bytes) else str(part).encode("utf-8")
+        h.update(len(data).to_bytes(8, "big"))   # length-prefixed: no ambiguous joins
+        h.update(data)
+    return h.hexdigest()
+
+
+def _cache_get(kind: str, key: str) -> Path | None:
+    if not _cache_enabled():
+        return None
+    path = _cache_root() / kind / key[:2] / key
+    return path if path.is_file() else None
+
+
+def _cache_put(kind: str, key: str, src: Path) -> None:
+    if not _cache_enabled():
+        return
+    dest = _cache_root() / kind / key[:2] / key
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f"{key}.{os.getpid()}.{threading.get_ident()}.tmp")
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)   # atomic: parallel builds never see a partial file
+    except OSError:
+        pass                    # a cache that cannot be written must not fail the build
+
+
+def clear_build_cache() -> list[str]:
+    """Remove the build cache (translated C and compiled objects). Returns removed paths."""
+    removed = []
+    for kind in ("c", "obj"):
+        folder = _cache_root() / kind
+        if folder.exists():
+            shutil.rmtree(folder, ignore_errors=True)
+            removed.append(str(folder))
+    return removed
+
+
+def _cc_identity() -> str:
+    cc = _cc()
+    try:
+        out = subprocess.run([cc, "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    first = out.splitlines()[0] if out.strip() else "unknown"
+    return f"{cc}|{first}"
+
+
+def _python_identity() -> str:
+    return f"{sys.version}|{sysconfig.get_config_var('EXT_SUFFIX') or ''}"
+
+
+def _cython_identity() -> str:
+    try:
+        import Cython
+        return Cython.__version__
+    except Exception:
+        return "unknown"
+
+
+def _cython_to_c(pyx: Path, c_out: Path, args: list[str], post_tag: str,
+                 post: Callable[[str], str], what: str) -> None:
+    """Translate `pyx` to `c_out`, reusing a cached result when the inputs are unchanged."""
+    key = _cache_key("cython", _cython_identity(), " ".join(args), post_tag, pyx.read_bytes())
+    hit = _cache_get("c", key)
+    if hit is not None:
+        shutil.copyfile(hit, c_out)
+        return
+    _run([*_cython_cmd(), *args, "-o", str(c_out), str(pyx)], what=what)
+    c_out.write_text(post(c_out.read_text(encoding="utf-8")), encoding="utf-8")
+    _cache_put("c", key, c_out)
+
+
+def _cc_to_file(c_file: Path, out: Path, args: list[str], what: str) -> None:
+    """Run `cc <args> c_file -o out`, reusing a cached object when the inputs are unchanged."""
+    key = _cache_key("cc", _cc_identity(), _python_identity(), " ".join(args), c_file.read_bytes())
+    hit = _cache_get("obj", key)
+    if hit is not None:
+        shutil.copyfile(hit, out)
+        return
+    _run([_cc(), *args, str(c_file), "-o", str(out)], what=what)
+    _cache_put("obj", key, out)
+
+
+def _jobs_count(n_tasks: int) -> int:
+    try:
+        limit = int(os.environ.get("PYFORGE_JOBS", "") or 0)
+    except ValueError:
+        limit = 0
+    if limit <= 0:
+        limit = os.cpu_count() or 1
+    return max(1, min(limit, n_tasks))
+
+
+def _run_parallel(tasks: list[tuple[str, Callable[[], Path]]]) -> dict[str, Path]:
+    """Run independent build steps concurrently. The first failure is raised."""
+    if len(tasks) == 1:
+        name, fn = tasks[0]
+        return {name: fn()}
+    results: dict[str, Path] = {}
+    with ThreadPoolExecutor(max_workers=_jobs_count(len(tasks))) as pool:
+        futures = {pool.submit(fn): name for name, fn in tasks}
+        try:
+            for fut in as_completed(futures):
+                results[futures[fut]] = fut.result()
+        except BaseException:
+            for fut in futures:
+                fut.cancel()
+            raise
+    return results
 
 
 def _rename_init_symbol(c_text: str, old: str, new: str) -> str:
@@ -366,47 +499,64 @@ def _embedded_registration_code(names: list[str]) -> str:
 
 
 def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> tuple[Path, dict, str]:
-    """Build a plain (non-standalone) executable into work/'app'. Returns path."""
+    """Build a plain (non-standalone) executable into work/'app'. Returns path.
+
+    Each module's Cython translation and C compilation is independent of the others,
+    so they run concurrently (see _run_parallel); the link step waits for all of them.
+    """
     src_dir = work / "src"
     pyx_files, report_bits, preview = _generate_sources(cfg, modules, src_dir, log)
     entry_name = next(iter(modules.modules))
     extra_names = [n for n in modules.modules if n != entry_name]
 
-    log("Generating C with Cython (--embed)" + (f" + {len(extra_names)} embedded module(s)" if extra_names else ""))
     obj_dir = work / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
-    objects: list[Path] = []
+    compile_args = [*_opt_flags(cfg), "-fPIC", *_python3_config("--cflags"), "-c"]
 
-    # extra modules first (plain C files)
-    for dotted in extra_names:
-        flat = dotted.replace(".", "__")
-        c_file = obj_dir / f"{flat}.c"
-        _run([*_cython_cmd(), "-3", f"--module-name={dotted}", "-o", str(c_file),
-              str(pyx_files[dotted])], what=f"Cython({dotted})")
-        c_file.write_text(_rename_init_symbol(c_file.read_text(encoding="utf-8"),
-                                              dotted.split(".")[-1], flat), encoding="utf-8")
-        obj = obj_dir / f"{flat}.o"
-        _compile_c_to_object(c_file, obj, cfg)
-        objects.append(obj)
-
-    # entry with embedded main
-    entry_c = obj_dir / "entry_embed.c"
-    cmd = [*_cython_cmd(), "--embed", "-3", "-o", str(entry_c), str(pyx_files[entry_name])]
-    if extra_names:
-        cmd.insert(2, "--embed-modules=" + ",".join(extra_names))
     if extra_names:
         # the entry's own pyx is compiled into the binary's main module: register the
-        # embedded submodules before its first import
+        # embedded submodules before its first import (done before any job reads it)
         _insert_after_directives(pyx_files[entry_name],
                                  _embedded_registration_code(extra_names))
-    _run(cmd, what="Cython embed")
-    text = entry_c.read_text(encoding="utf-8")
-    for dotted in extra_names:
-        text = _rename_init_symbol(text, dotted, dotted.replace(".", "__"))
-    entry_c.write_text(text, encoding="utf-8")
-    entry_obj = obj_dir / "entry_embed.o"
-    _compile_c_to_object(entry_c, entry_obj, cfg)
-    objects.insert(0, entry_obj)
+
+    def module_job(dotted: str) -> Path:
+        flat = dotted.replace(".", "__")
+        last = dotted.split(".")[-1]
+        c_file = obj_dir / f"{flat}.c"
+        obj = obj_dir / f"{flat}.o"
+        _cython_to_c(pyx_files[dotted], c_file, ["-3", f"--module-name={dotted}"],
+                     post_tag=f"rename:{last}->{flat}",
+                     post=lambda text: _rename_init_symbol(text, last, flat),
+                     what=f"Cython({dotted})")
+        _cc_to_file(c_file, obj, compile_args, what="C compilation")
+        return obj
+
+    def entry_job() -> Path:
+        entry_c = obj_dir / "entry_embed.c"
+        embed_args = ["--embed"]
+        if extra_names:
+            embed_args.append("--embed-modules=" + ",".join(extra_names))
+        embed_args.append("-3")
+
+        def rename_embedded(text: str) -> str:
+            for dotted in extra_names:
+                text = _rename_init_symbol(text, dotted, dotted.replace(".", "__"))
+            return text
+
+        _cython_to_c(pyx_files[entry_name], entry_c, embed_args,
+                     post_tag="embed:" + ",".join(extra_names),
+                     post=rename_embedded, what="Cython embed")
+        entry_obj = obj_dir / "entry_embed.o"
+        _cc_to_file(entry_c, entry_obj, compile_args, what="C compilation")
+        return entry_obj
+
+    tasks: list[tuple[str, Callable[[], Path]]] = [(entry_name, entry_job)]
+    tasks += [(dotted, partial(module_job, dotted)) for dotted in extra_names]
+    if extra_names:
+        log(f"Translating and compiling {len(tasks)} module(s) in parallel "
+            f"({_jobs_count(len(tasks))} job(s))")
+    built = _run_parallel(tasks)
+    objects = [built[entry_name]] + [built[dotted] for dotted in extra_names]
 
     log("Linking executable against libpython")
     out_bin = work / "app"
@@ -433,15 +583,15 @@ def _build_module_at(cfg: BuildConfig, entry: Path, work: Path, log) -> tuple[Pa
     last = name.split(".")[-1]
     c_file = work / f"{last}.c"
     log("Generating C and building extension module")
-    _run([*_cython_cmd(), "-3", f"--module-name={name}", "-o", str(c_file),
-          str(pyx_files[name])], what="Cython")
+    _cython_to_c(pyx_files[name], c_file, ["-3", f"--module-name={name}"],
+                 post_tag="none", post=lambda text: text, what="Cython")
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     # a package's __init__ is stored as __init__<suffix> inside the package directory
     file_stem = "__init__" if entry.stem == "__init__" else last
     out = work / f"{file_stem}{suffix}"
-    cmd = [_cc(), *_opt_flags(cfg), "-fPIC", "-shared",
-           *_python3_config("--cflags"), str(c_file), "-o", str(out)]
-    _run(cmd, what="C compilation")
+    _cc_to_file(c_file, out,
+                [*_opt_flags(cfg), "-fPIC", "-shared", *_python3_config("--cflags")],
+                what="C compilation")
     return out, report_bits, preview
 
 

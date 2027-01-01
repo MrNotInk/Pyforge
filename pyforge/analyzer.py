@@ -139,6 +139,8 @@ class FuncAnalysis:
     is_method: bool = False
     has_decorators: bool = False
     is_async: bool = False
+    is_nested: bool = False     # defined inside another function (no cpdef)
+    has_closure: bool = False   # contains lambda/genexp (no cpdef: Cython forbids closures there)
     arg_types: dict[str, str] = field(default_factory=dict)             # aggressive inference
     arg_types_annotated: dict[str, str] = field(default_factory=dict)   # annotations only
     local_types: dict[str, str] = field(default_factory=dict)
@@ -239,6 +241,21 @@ def analyze(source: str) -> Analysis:
 
     func_nodes = [n for n in ast.walk(tree)
                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
+    # Functions defined inside another function (any depth, through classes)
+    # cannot be converted to cpdef — Cython only allows C function
+    # definitions at module level or in cdef class bodies.
+    nested_ids: set[int] = set()
+    stack: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while stack:
+        node, inside_func = stack.pop()
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if inside_func:
+                    nested_ids.add(id(child))
+                stack.append((child, True))
+            else:
+                stack.append((child, inside_func))
 
     # Interprocedural typing: a call to a module-level function whose return
     # annotation is a C-convertible type yields that type in the caller.
@@ -357,6 +374,10 @@ def analyze(source: str) -> Analysis:
             is_method=bool(params) and params[0] in ("self", "cls"),
             has_decorators=bool(fn.decorator_list),
             is_async=isinstance(fn, ast.AsyncFunctionDef),
+            is_nested=id(fn) in nested_ids,
+            has_closure=any(isinstance(sub, (ast.Lambda, ast.GeneratorExp,
+                                             ast.FunctionDef, ast.AsyncFunctionDef))
+                            for sub in ast.walk(fn) if sub is not fn),
             arg_types={k: v for k, v in arg_types.items() if v in C_TYPES},
             arg_types_annotated=arg_types_annotated,
             local_types=local_types,

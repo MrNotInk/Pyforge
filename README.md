@@ -187,9 +187,26 @@ it looks for `<name>/` or `src/<name>/` with an `__init__.py`, and falls back to
 top-level package when there is exactly one. The version comes from `[project] version`, or
 from `[tool.hatch.version] path` when it is dynamic.
 
+### Build speed
+
+Every module is translated and compiled as an independent job, and the jobs run in parallel
+(one per CPU core by default). Cython's output and the compiled objects are also cached,
+keyed on their inputs: the Python source, the Cython and C compiler versions, the compiler
+flags, and the Python version. A rebuild therefore only recompiles modules whose source or
+inputs changed. The cache applies to every build made with the default Cython backend.
+
+| Variable | Effect |
+|---|---|
+| `PYFORGE_JOBS=N` | Maximum number of modules built at once. Default: CPU count. |
+| `PYFORGE_NO_CACHE=1` | Ignore and do not write the build cache. |
+| `PYFORGE_CACHE=/path` | Store the build cache under `/path/c` and `/path/obj`. |
+
+`pyforge clean --cache` clears the build cache together with the JIT cache.
+
 Limitations of project builds:
 
-- Each module is compiled separately, with no build cache, so large projects take a while.
+- The first build of a large project takes a while. Later builds reuse unchanged modules from
+  the build cache (see [Build speed](#build-speed)).
 - A tool binary contains the project's own modules. Third-party packages are not bundled
   into a default binary; use `--onefile` to bundle them.
 - Library wheels are built for the running interpreter and platform only. They are not
@@ -337,7 +354,7 @@ pyforge run main.py -n 40
 pyforge compile main.py --onefile
 
 pyforge clean               # remove build/, .pyforge-cache/, __pycache__/
-pyforge clean --cache       # also clear the JIT cache
+pyforge clean --cache       # also clear the JIT and build caches
 ```
 
 ---
