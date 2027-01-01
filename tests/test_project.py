@@ -250,6 +250,43 @@ class TestCythonModuleNames(unittest.TestCase):
             self.assertIn("PyInit_core", c_file.read_text(encoding="utf-8", errors="ignore"))
 
 
+@unittest.skipUnless(_HAS_CYTHON, "Cython not installed")
+class TestEmbeddedDottedModules(unittest.TestCase):
+    """Tool binaries embed package modules; C symbols must be valid identifiers."""
+
+    def test_embed_c_has_no_dotted_symbols(self):
+        from pyforge.compiler import BuildConfig, _generate_sources, _rename_init_symbol
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root / "greet" / "__init__.py", "")
+            _write(root / "greet" / "cli.py", "from greet.text import message\n")
+            _write(root / "greet" / "text.py", "def message(n):\n    return n\n")
+            entry = _write(root / "entry.py", "from greet.cli import message\n")
+            mm = discover_modules(entry, follow=True, search_path=[root])
+            pyx, _, _ = _generate_sources(BuildConfig(entry=entry, output=None), mm,
+                                          root / "src", lambda _m: None)
+            extra = [n for n in mm.modules if n != "entry"]
+            c_text = ""
+            for dotted in extra:
+                flat = dotted.replace(".", "__")
+                c_file = root / f"{flat}.c"
+                subprocess.run([sys.executable, "-m", "cython", "-3", f"--module-name={dotted}",
+                                "-o", str(c_file), str(pyx[dotted])], check=True,
+                               capture_output=True)
+                c_file.write_text(_rename_init_symbol(c_file.read_text(encoding="utf-8"),
+                                                      dotted.split(".")[-1], flat))
+            embed = root / "embed.c"
+            subprocess.run([sys.executable, "-m", "cython", "--embed",
+                            "--embed-modules=" + ",".join(extra), "-3", "-o", str(embed),
+                            str(pyx["entry"])], check=True, capture_output=True)
+            c_text = embed.read_text(encoding="utf-8")
+            for dotted in extra:
+                c_text = _rename_init_symbol(c_text, dotted, dotted.replace(".", "__"))
+            self.assertNotRegex(c_text, r"PyInit_\w+\.\w")
+            self.assertIn('PyImport_AppendInittab("greet.cli"', c_text)
+            self.assertIn("PyInit_greet__cli", c_text)
+
+
 @unittest.skipUnless(_HAS_CYTHON and _HAS_PYTHON_H, "needs Cython and Python.h")
 class TestEndToEndProjectBuild(unittest.TestCase):
     """Compiles real code, imports/runs the result. Runs in CI where Python.h exists."""

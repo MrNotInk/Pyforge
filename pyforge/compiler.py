@@ -308,6 +308,19 @@ def _compile_c_to_object(c_file: Path, obj_file: Path, cfg: BuildConfig) -> None
     _run(cmd, what="C compilation")
 
 
+def _rename_init_symbol(c_text: str, old: str, new: str) -> str:
+    """Rename the C init symbol `PyInit_<old>` to `PyInit_<new>`.
+
+    A dotted module such as `pkg.cli` must keep its dotted name in the import table
+    (the name Python imports), but C identifiers cannot contain dots. Cython's embed
+    code uses the dotted name as a symbol, so the symbol is given a valid name
+    (`PyInit_pkg__cli`) in both the module's C file and the embedding C file.
+    """
+    if old == new:
+        return c_text
+    return re.sub(r"PyInit_" + re.escape(old) + r"(?!\w)", "PyInit_" + new, c_text)
+
+
 def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> tuple[Path, dict, str]:
     """Build a plain (non-standalone) executable into work/'app'. Returns path."""
     src_dir = work / "src"
@@ -326,6 +339,8 @@ def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> t
         c_file = obj_dir / f"{flat}.c"
         _run([*_cython_cmd(), "-3", f"--module-name={dotted}", "-o", str(c_file),
               str(pyx_files[dotted])], what=f"Cython({dotted})")
+        c_file.write_text(_rename_init_symbol(c_file.read_text(encoding="utf-8"),
+                                              dotted.split(".")[-1], flat), encoding="utf-8")
         obj = obj_dir / f"{flat}.o"
         _compile_c_to_object(c_file, obj, cfg)
         objects.append(obj)
@@ -336,6 +351,10 @@ def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> t
     if extra_names:
         cmd.insert(2, "--embed-modules=" + ",".join(extra_names))
     _run(cmd, what="Cython embed")
+    text = entry_c.read_text(encoding="utf-8")
+    for dotted in extra_names:
+        text = _rename_init_symbol(text, dotted, dotted.replace(".", "__"))
+    entry_c.write_text(text, encoding="utf-8")
     entry_obj = obj_dir / "entry_embed.o"
     _compile_c_to_object(entry_c, entry_obj, cfg)
     objects.insert(0, entry_obj)
