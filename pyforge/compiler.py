@@ -36,12 +36,11 @@ from pathlib import Path, PurePosixPath
 
 from . import __version__
 from .codegen import generate_pyx
+from .errors import BuildError
 
 LogFn = object  # callable[[str], None] | None
 
 
-class BuildError(RuntimeError):
-    pass
 
 
 @dataclass
@@ -61,6 +60,10 @@ class BuildConfig:
     data_files: list[str] = field(default_factory=list)   # "src[:dest]"
     work_dir: Path | None = None
     keep_build: bool = False
+    # Dotted import name for module mode (e.g. "pkg.sub", or "pkg" for __init__.py).
+    module_name: str | None = None
+    # Extra directories searched for local imports (e.g. a project's src/ dir).
+    search_path: list[Path] = field(default_factory=list)
 
 
 @dataclass
@@ -169,18 +172,28 @@ class ModuleMap:
     modules: dict[str, Path] = field(default_factory=dict)  # dotted name -> file
 
 
-def _resolve_import(dotted: str, search_dirs: list[Path]) -> Path | None:
+def _resolve_import(dotted: str, search_dirs: list[Path]) -> tuple[Path, Path] | None:
+    """Return (file, search_dir_it_was_found_in) for a dotted module name."""
     parts = dotted.split(".")
     for base in search_dirs:
         candidate = base.joinpath(*parts)
         if candidate.with_suffix(".py").is_file():
-            return candidate.with_suffix(".py")
+            return candidate.with_suffix(".py"), base
         if (candidate / "__init__.py").is_file():
-            return candidate / "__init__.py"
+            return candidate / "__init__.py", base
     return None
 
 
-def discover_modules(entry: Path, follow: bool = True) -> ModuleMap:
+def _dotted_name(path: Path, base: Path) -> str:
+    """Import name of `path` when `base` is on sys.path (pkg/__init__.py -> pkg)."""
+    parts = list(path.resolve().relative_to(base.resolve()).with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(_safe_module_name(p) for p in parts)
+
+
+def discover_modules(entry: Path, follow: bool = True,
+                     search_path: list[Path] | None = None) -> ModuleMap:
     entry = entry.resolve()
     stem = "pyforge_main" if entry.stem == "__main__" else _safe_module_name(entry.stem)
     result = ModuleMap(modules={stem: entry})
@@ -188,9 +201,15 @@ def discover_modules(entry: Path, follow: bool = True) -> ModuleMap:
         return result
     # entry named __main__.py still works: it is compiled under its safe
     # alias inside the binary and re-labelled __main__ at startup (see build).
-    search_dirs = [entry.parent]
+    search_dirs = [entry.parent, *(p.resolve() for p in (search_path or []))]
     seen_files = {entry}
     queue: list[tuple[str, Path]] = [(stem, entry)]
+
+    def _add(name: str, found: Path) -> None:
+        seen_files.add(found.resolve())
+        result.modules[name] = found
+        queue.append((name, found))
+
     while queue:
         dotted, path = queue.pop(0)
         try:
@@ -213,15 +232,22 @@ def discover_modules(entry: Path, follow: bool = True) -> ModuleMap:
                 if root and node.module:
                     targets += [f"{root}.{a.name}" for a in node.names]
             for target in targets:
-                found = _resolve_import(target, search_dirs)
-                if found and found.resolve() not in seen_files:
-                    seen_files.add(found.resolve())
-                    mod_name = found.relative_to(entry.parent).with_suffix("").as_posix().replace("/", ".")
-                    if mod_name.endswith(".__init__"):
-                        mod_name = mod_name[: -len(".__init__")]
-                    mod_name = ".".join(_safe_module_name(p) for p in mod_name.split("."))
-                    result.modules[mod_name] = found
-                    queue.append((mod_name, found))
+                hit = _resolve_import(target, search_dirs)
+                if not hit:
+                    continue
+                found, base = hit
+                if found.resolve() in seen_files:
+                    continue
+                mod_name = _dotted_name(found, base)
+                _add(mod_name, found)
+                # importing pkg.sub also runs pkg/__init__.py: bundle the parents too
+                parts = mod_name.split(".")
+                for i in range(1, len(parts)):
+                    prefix = ".".join(parts[:i])
+                    parent_hit = _resolve_import(prefix, search_dirs)
+                    if parent_hit and parent_hit[0].name == "__init__.py" \
+                            and parent_hit[0].resolve() not in seen_files:
+                        _add(prefix, parent_hit[0])
     return result
 
 
@@ -332,15 +358,19 @@ def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> t
 
 
 def _build_module_at(cfg: BuildConfig, entry: Path, work: Path, log) -> tuple[Path, dict, str]:
-    modules = ModuleMap(modules={_safe_module_name(entry.stem): entry})
+    name = cfg.module_name or _safe_module_name(entry.stem)
+    modules = ModuleMap(modules={name: entry})
     src_dir = work / "src"
     pyx_files, report_bits, preview = _generate_sources(cfg, modules, src_dir, log)
-    stem = next(iter(modules.modules))
-    c_file = work / f"{stem}.c"
+    last = name.split(".")[-1]
+    c_file = work / f"{last}.c"
     log("Generating C and building extension module")
-    _run([*_cython_cmd(), "-3", "-o", str(c_file), str(pyx_files[stem])], what="Cython")
+    _run([*_cython_cmd(), "-3", f"--module-name={name}", "-o", str(c_file),
+          str(pyx_files[name])], what="Cython")
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
-    out = work / f"{stem}{suffix}"
+    # a package's __init__ is stored as __init__<suffix> inside the package directory
+    file_stem = "__init__" if entry.stem == "__init__" else last
+    out = work / f"{file_stem}{suffix}"
     cmd = [_cc(), *_opt_flags(cfg), "-fPIC", "-shared",
            *_python3_config("--cflags"), str(c_file), "-o", str(out)]
     _run(cmd, what="C compilation")
@@ -672,11 +702,12 @@ def build(cfg: BuildConfig, log=None) -> BuildResult:
         elif cfg.mode == "module":
             built, report_bits, preview = _build_module_at(cfg, entry, work, log)
             extra_info = report_bits
-            modules_map = ModuleMap(modules={_safe_module_name(entry.stem): entry})
+            modules_map = ModuleMap(modules={cfg.module_name or _safe_module_name(entry.stem): entry})
         else:
             log("Discovering local imports (whole-program)" if cfg.follow_imports
                 else "Using entry module only (--no-follow-imports)")
-            modules_map = discover_modules(entry, follow=cfg.follow_imports)
+            modules_map = discover_modules(entry, follow=cfg.follow_imports,
+                                           search_path=cfg.search_path)
             for dotted in modules_map.modules:
                 log(f"  module: {dotted}")
             built, report_bits, preview = _build_binary_at(cfg, modules_map, work, log)

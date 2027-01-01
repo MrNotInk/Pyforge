@@ -24,6 +24,7 @@ single-file executable, or an importable extension module from ordinary Python s
 - [Installation](#installation)
 - [Quick start](#quick-start)
 - [Compilation modes](#compilation-modes)
+- [Project builds](#project-builds)
 - [Runtime JIT](#runtime-jit)
 - [CLI reference](#cli-reference)
 - [How it works](#how-it-works)
@@ -158,6 +159,46 @@ module. It is the same typed-Cython code path used by `@jit`, built ahead of tim
 
 ---
 
+## Project builds
+
+`pyforge build <dir>` builds a whole project from its `pyproject.toml`, the same way a
+wheel build finds the package:
+
+```bash
+cd my-project
+pyforge build .            # output in ./dist/
+```
+
+PyForge chooses the output from what the project declares:
+
+- **Tool** — the project has `[project.scripts]` (or `[project.gui-scripts]`). Each
+  console script becomes an executable in `dist/`, named after the script. A small
+  generated wrapper calls the script's function, as a console entry point does.
+  `--onefile` builds standalone single-file executables instead.
+- **Library or framework** — no scripts. Every module of the package is compiled to a
+  CPython extension (`.so` on Linux and macOS) in its package directory, and the result
+  is packed into a wheel in `dist/` for the running interpreter, for example
+  `dist/my_lib-1.2.3-cp311-cp311-linux_x86_64.whl`. Non-Python package files such as
+  `py.typed` and `.pyi` stubs are kept. Python sources are not shipped. Install the wheel
+  with `pip install dist/<wheel>`.
+
+Package discovery uses `[tool.hatch.build.targets.wheel] packages` when it is set. Otherwise
+it looks for `<name>/` or `src/<name>/` with an `__init__.py`, and falls back to the single
+top-level package when there is exactly one. The version comes from `[project] version`, or
+from `[tool.hatch.version] path` when it is dynamic.
+
+Limitations of project builds:
+
+- Each module is compiled separately, with no build cache, so large projects take a while.
+- A tool binary contains the project's own modules. Third-party packages are not bundled
+  into a default binary; use `--onefile` to bundle them.
+- Library wheels are built for the running interpreter and platform only. They are not
+  cross-platform or manylinux-compliant wheels.
+- Names that Cython reserves (such as `DEF`, `cdef`, or `include`) are allowed as local
+  variables but cannot be module-level names. PyForge reports them with a clear error.
+
+---
+
 ## Runtime JIT
 
 ```python
@@ -212,7 +253,8 @@ pyforge run examples/jit_demo.py
 ## CLI reference
 
 ```
-pyforge compile <entry.py> [options]
+pyforge build <dir> [options]            # project: tools -> executables, libraries -> wheel
+pyforge compile <entry.py> [options]     # single program (alias: build)
 pyforge run <script.py> [args...]
 pyforge bench [options]
 pyforge doctor
@@ -220,6 +262,12 @@ pyforge init <name> [--force]
 pyforge clean [path] [--cache]
 pyforge --version
 ```
+
+### `build <dir>` (project)
+
+Passing a directory to `build` or `compile` builds the project described by its
+`pyproject.toml`. See [Project builds](#project-builds). Options: `-o DIR` (default
+`./dist`), `--onefile` (tools only), `--safe-types`, `--no-type`, `--keep-build`, `-q`.
 
 ### `compile`
 
@@ -379,11 +427,13 @@ pyforge/
   codegen.py      typed .pyx generation
   jit.py          @jit decorator and persistent compile cache
   compiler.py     binary, onefile, and extension-module backends
+  project.py      `pyforge build <dir>`: tool binaries and library wheels
   bench.py        CPython vs JIT vs binary vs Nuitka benchmarks
 examples/         fib.py, app.py (+ helper_local.py), mandelbrot.py,
                   jit_demo.py, optimized_counter.py, print_throttle.py
-tests/            unittest suites: test_pyforge.py (smoke, end-to-end) and
-                  test_hardening.py (JIT, inference, packaging helpers)
+tests/            unittest suites: test_pyforge.py (smoke, end-to-end),
+                  test_hardening.py (JIT, inference, packaging helpers), and
+                  test_project.py (project builds, wheels, tool wrappers)
 .github/workflows/ci.yml  lint, tests on Linux, and wheel build
 scripts/          preflight.py — environment and build-backend sanity checks
 demo.sh           end-to-end tour of all compilation modes
