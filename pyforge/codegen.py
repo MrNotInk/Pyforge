@@ -11,10 +11,12 @@ stay `def`, typed ones become `cpdef <C type> name(<C params>)`.
 """
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass, field
 
 from .analyzer import Analysis, FuncAnalysis, analyze, optimize_source
+from .errors import BuildError
 
 C_TYPES = {"int", "long", "double", "bint"}
 
@@ -108,6 +110,71 @@ def _typed_signature(fn: FuncAnalysis, header: str,
     return f"cpdef {return_type} {name}({', '.join(typed)}):"
 
 
+# Identifiers that Cython parses as its own keywords/statements. A Python program may
+# use them as ordinary names, so they must be renamed before Cython sees the source.
+CYTHON_RESERVED = frozenset({"include", "cimport", "cdef", "cpdef", "ctypedef",
+                             "DEF", "IF", "ELIF", "sizeof", "NULL"})
+
+
+def rename_cython_reserved(source: str) -> str:
+    """Rename reserved names used as *local variables* inside functions.
+
+    `include = path` inside a function is a syntax error in Cython. Renaming the
+    local to `_pf_include` keeps the program's behaviour, because a local is not
+    visible outside its function. Reserved names used anywhere else (module-level
+    names, function names, parameters, imports, keyword arguments) cannot be renamed
+    without changing the program's interface, so they raise a clear error.
+    """
+    if not any(re.search(r"\b%s\b" % word, source) for word in CYTHON_RESERVED):
+        return source
+    tree = ast.parse(source)
+
+    def blocked(name: str, where: str, line: int) -> BuildError:
+        return BuildError(f"line {line}: '{name}' is a Cython keyword and cannot be used as "
+                          f"{where}; rename it (it is allowed as a local variable)")
+
+    functions = [n for n in ast.walk(tree)
+                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    # names bound inside a function body (locals), by function
+    locals_by_fn = []
+    for fn in functions:
+        bound = set()
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                bound.add(sub.id)
+        locals_by_fn.append((fn, bound))
+    inside_fn_nodes = {id(sub) for fn in functions for sub in ast.walk(fn)}
+
+    renames: dict[int, list[tuple[int, int, str]]] = {}  # line -> (col_bytes, end_bytes, new)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in CYTHON_RESERVED:
+            if id(node) not in inside_fn_nodes:
+                raise blocked(node.id, "a module-level name", node.lineno)
+            renames.setdefault(node.lineno, []).append(
+                (node.col_offset, node.end_col_offset, f"_pf_{node.id}"))
+        elif isinstance(node, ast.arg) and node.arg in CYTHON_RESERVED:
+            raise blocked(node.arg, "a parameter name", node.lineno)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                and node.name in CYTHON_RESERVED:
+            raise blocked(node.name, "a function or class name", node.lineno)
+        elif isinstance(node, ast.alias) and (node.asname or node.name).split(".")[0] in CYTHON_RESERVED:
+            raise blocked((node.asname or node.name), "an import name", node.lineno)
+        elif isinstance(node, ast.keyword) and node.arg in CYTHON_RESERVED:
+            raise blocked(node.arg, "a keyword argument", node.value.lineno)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)) and set(node.names) & CYTHON_RESERVED:
+            raise blocked(sorted(set(node.names) & CYTHON_RESERVED)[0], "a global/nonlocal name",
+                          node.lineno)
+
+    lines = source.split("\n")
+    for lineno, edits in renames.items():
+        raw = lines[lineno - 1].encode("utf-8")
+        # apply right-to-left so earlier byte offsets stay valid
+        for col, end, new in sorted(edits, reverse=True):
+            raw = raw[:col] + new.encode("utf-8") + raw[end:]
+        lines[lineno - 1] = raw.decode("utf-8")
+    return "\n".join(lines)
+
+
 def generate_pyx(source: str, *, aggressive: bool = True, safe_types: bool = False,
                  optimize: bool = True, boundscheck: bool = False) -> CodegenResult:
     """Generate typed .pyx source from Python source.
@@ -117,6 +184,7 @@ def generate_pyx(source: str, *, aggressive: bool = True, safe_types: bool = Fal
     neither          -> plain Cython (still compiled, minimal speedup)
     """
     folded = 0
+    source = rename_cython_reserved(source)
     working = source
     if optimize:
         working, folded = optimize_source(source)

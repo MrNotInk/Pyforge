@@ -29,8 +29,46 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-q", "--quiet", action="store_true", help="less output")
 
 
+def _cmd_build_project(args: argparse.Namespace) -> int:
+    """`pyforge build <dir>`: build the project described by its pyproject.toml."""
+    from .project import build_project, load_project
+
+    root = Path(args.input)
+    mode = "onefile" if (args.onefile or args.standalone) else "binary"
+    out = Path(args.output) if args.output else None
+
+    def log(message: str) -> None:
+        if not args.quiet:
+            ui.step(message)
+
+    if not args.quiet:
+        ui.banner()
+    try:
+        kind = load_project(root).kind
+        if not args.quiet:
+            ui.info(f"project: {root.resolve()}  ·  "
+                    + ("tool → executables" if kind == "tool" else "library → .so wheel"))
+        with ui.spinner(f"Building {root.name or root.resolve().name} …") if not args.quiet else _nullcontext():
+            outputs = build_project(root, out_dir=out, mode=mode, aggressive=not args.no_type
+                                    and not args.safe_types, safe_types=args.safe_types,
+                                    keep_build=args.keep_build, log=log)
+    except BuildError as exc:
+        ui.error(str(exc))
+        return 1
+    if not args.quiet:
+        ui.show_table("PyForge project build complete", ["", ""],
+                      [[str(i + 1), str(path.resolve())] for i, path in enumerate(outputs)])
+        if kind == "library":
+            ui.panel("Install it",
+                     f"  pip install {outputs[0].resolve()}\n"
+                     "  # or: python3 -m pip install --force-reinstall <wheel>")
+    return 0
+
+
 def _cmd_compile(args: argparse.Namespace) -> int:
     entry = Path(args.input)
+    if entry.is_dir():
+        return _cmd_build_project(args)
     if not args.quiet:
         ui.banner()
     if args.onefile:
@@ -338,6 +376,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="pyforge",
         description="PyForge — JIT + Typed Cython + Nuitka-style AOT compiler for Python.",
         epilog="examples:\n"
+               "  pyforge build .                        # project: tools -> executables, libraries -> .so wheel\n"
                "  pyforge compile app.py                 # plain binary -> ./dist/app\n"
                "  pyforge compile app.py --onefile       # standalone single file\n"
                "  pyforge compile lib.py --mode module   # .so extension\n"
@@ -347,8 +386,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"PyForge {__version__}")
     sub = parser.add_subparsers(dest="command")
 
-    p_compile = sub.add_parser("compile", aliases=["build"], help="compile a Python program")
-    p_compile.add_argument("input", help="entry .py file")
+    p_compile = sub.add_parser("compile", aliases=["build"],
+                               help="compile a program (file) or a whole project (directory)")
+    p_compile.add_argument("input", nargs="?", default=".",
+                           help="entry .py file, or a project directory (default: .)")
     p_compile.add_argument("-o", "--output", help="output path (default: ./dist/<name>)")
     p_compile.add_argument("--mode", choices=["binary", "onefile", "module"], default="binary",
                            help="binary = plain executable (default); module = .so extension")

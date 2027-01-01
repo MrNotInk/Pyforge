@@ -99,6 +99,58 @@ class TestInterproceduralTyping(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+class TestCythonReservedNames(unittest.TestCase):
+    def test_reserved_local_is_renamed(self):
+        from pyforge.codegen import rename_cython_reserved
+        src = "def f(n):\n    include = n\n    return include\n"
+        out = rename_cython_reserved(src)
+        self.assertNotRegex(out, r"(?<!_pf_)include = n")
+        self.assertIn("_pf_include = n", out)
+        self.assertIn("return _pf_include", out)
+
+    def test_attribute_named_like_keyword_is_untouched(self):
+        from pyforge.codegen import rename_cython_reserved
+        src = "def f(obj):\n    x = obj.include\n    return x\n"
+        self.assertEqual(rename_cython_reserved(src), src)
+
+    def test_module_level_reserved_name_is_a_clear_error(self):
+        from pyforge.codegen import generate_pyx
+        from pyforge.errors import BuildError
+        with self.assertRaisesRegex(BuildError, "'DEF' is a Cython keyword"):
+            generate_pyx("DEF = 3\ndef f():\n    return DEF\n")
+
+    @unittest.skipUnless(_HAS_CYTHON, "Cython not installed")
+    def test_cli_module_translates_through_cython(self):
+        """pyforge/cli.py uses `include` as a local and `nonlocal` in a nested def."""
+        from pyforge.codegen import generate_pyx
+        src = (Path(__file__).resolve().parent.parent / "pyforge" / "cli.py").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            pyx = Path(tmp) / "cli.pyx"
+            pyx.write_text(generate_pyx(src).pyx_source, encoding="utf-8")
+            proc = subprocess.run([sys.executable, "-m", "cython", "-3", "-o",
+                                   str(Path(tmp) / "cli.c"), str(pyx)],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+
+
+class TestNonlocal(unittest.TestCase):
+    def test_nonlocal_is_not_redeclared_in_inner_function(self):
+        src = textwrap.dedent("""\
+            def outer(n):
+                ok = True
+                def check(x):
+                    nonlocal ok
+                    if x:
+                        ok = False
+                    return ok
+                check(n)
+                return ok
+            """)
+        pyx = generate_pyx(src).pyx_source
+        self.assertNotIn("cdef bint ok", pyx)
+        self.assertNotIn("cdef int ok", pyx)
+
+
 class TestPackagingHelpers(unittest.TestCase):
     def test_data_destination_cannot_escape(self):
         src = Path("x.txt")

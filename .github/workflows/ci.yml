@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write   # lets failing runs post their test output as a PR comment
 
 jobs:
   test:
@@ -42,7 +43,33 @@ jobs:
         run: python -m pyflakes pyforge tests
 
       - name: Unit and end-to-end tests
-        run: python -m unittest discover -s tests -v
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -v 2>&1 | tee test-output.txt
+
+      - name: Post failing test output to the PR
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          JOB_NAME: ${{ matrix.python-version }} on ${{ matrix.os }}
+        run: |
+          {
+            echo "### CI test output: Python ${JOB_NAME} (failure tail)"
+            echo '```'
+            tail -c 12000 test-output.txt
+            echo '```'
+          } > comment.md
+          gh pr comment "$PR_NUMBER" --body-file comment.md
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output-${{ matrix.python-version }}-${{ matrix.os }}
+          path: test-output.txt
+          if-no-files-found: ignore
 
   package:
     name: Build sdist and wheel

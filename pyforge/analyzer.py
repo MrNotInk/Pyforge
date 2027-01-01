@@ -328,7 +328,8 @@ def analyze(source: str) -> Analysis:
 
         globals_declared = set()
         for sub in ast.walk(fn):
-            if isinstance(sub, ast.Global):
+            if isinstance(sub, (ast.Global, ast.Nonlocal)):
+                # names from an enclosing scope must not be re-declared as locals
                 globals_declared.update(sub.names)
 
         local_types = {k: v for k, v in env.items()
