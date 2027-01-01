@@ -336,24 +336,29 @@ def _embedded_registration_code(names: list[str]) -> str:
 
     Built-in modules are found through the import table by name. Whether the import
     system consults that table for a submodule depends on the Python version, so the
-    modules are created and initialised directly with _imp.create_builtin and
-    _imp.exec_builtin (the two steps the built-in importer performs), then placed in
-    sys.modules. Parents are registered before children.
+    modules are created with _imp.create_builtin and registered first; their bodies are
+    then run with _imp.exec_builtin (the two steps the built-in importer performs).
+    Running bodies only after every module is registered lets sibling imports resolve.
     """
     ordered = sorted(names, key=lambda n: (n.count("."), n))
     return (
         "import sys as _pf_sys\n"
         "import _imp as _pf_imp\n"
         "from types import SimpleNamespace as _pf_ns\n"
-        f"for _pf_name in {tuple(ordered)!r}:\n"
+        f"_pf_names = {tuple(ordered)!r}\n"
+        "_pf_created = []\n"
+        "for _pf_name in _pf_names:\n"
         "    if _pf_name in _pf_sys.modules:\n"
         "        continue\n"
         "    _pf_mod = _pf_imp.create_builtin(_pf_ns(name=_pf_name))\n"
-        "    _pf_imp.exec_builtin(_pf_mod)\n"
         "    _pf_sys.modules[_pf_name] = _pf_mod\n"
         "    if '.' in _pf_name:\n"
         "        _pf_parent, _pf_child = _pf_name.rsplit('.', 1)\n"
         "        setattr(_pf_sys.modules[_pf_parent], _pf_child, _pf_mod)\n"
+        "    _pf_created.append(_pf_mod)\n"
+        "# all modules exist before any body runs, so sibling imports resolve\n"
+        "for _pf_mod in _pf_created:\n"
+        "    _pf_imp.exec_builtin(_pf_mod)\n"
         "\n"
     )
 

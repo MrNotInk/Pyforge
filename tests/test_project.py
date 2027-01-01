@@ -284,6 +284,8 @@ class TestEmbeddedDottedModules(unittest.TestCase):
                 return types.ModuleType(spec.name)   # created, body not yet run
             def exec_builtin(m):
                 if m.__name__ == "greet.cli":          # body runs here, as in CPython
+                    # like `from greet.text import message`: the sibling must already exist
+                    assert "greet.text" in sys.modules, "sibling not registered yet"
                     m.main = lambda: "ran"
             fake.create_builtin = create_builtin
             fake.exec_builtin = exec_builtin
