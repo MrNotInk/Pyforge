@@ -321,20 +321,39 @@ def _rename_init_symbol(c_text: str, old: str, new: str) -> str:
     return re.sub(r"PyInit_" + re.escape(old) + r"(?!\w)", "PyInit_" + new, c_text)
 
 
-def _mark_embedded_package(pyx: Path) -> None:
-    """Give an embedded package's __init__ a __path__.
-
-    Python only imports `pkg.sub` when `pkg` has a __path__ attribute. A package
-    compiled as a plain extension module gets one from the import system; a built-in
-    module (embedded in a tool binary) does not, so it is added here. The line goes
-    after the leading Cython directive comments so those keep their effect.
-    """
+def _insert_after_directives(pyx: Path, code: str) -> None:
+    """Insert `code` after the leading comment/blank lines (Cython directives stay effective)."""
     lines = pyx.read_text(encoding="utf-8").splitlines()
     at = 0
     while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith("#")):
         at += 1
-    lines.insert(at, "__path__ = []")
+    lines[at:at] = code.splitlines()
     pyx.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _embedded_registration_code(names: list[str]) -> str:
+    """Python that registers embedded (built-in) submodules before any user import.
+
+    Built-in modules are found through the import table by name. Whether the import
+    system consults that table for a submodule depends on the Python version, so the
+    modules are registered in sys.modules directly with _imp.create_builtin (the same
+    call the built-in importer uses). Parents are registered before children.
+    """
+    ordered = sorted(names, key=lambda n: (n.count("."), n))
+    return (
+        "import sys as _pf_sys\n"
+        "import _imp as _pf_imp\n"
+        "from types import SimpleNamespace as _pf_ns\n"
+        f"for _pf_name in {tuple(ordered)!r}:\n"
+        "    if _pf_name in _pf_sys.modules:\n"
+        "        continue\n"
+        "    _pf_mod = _pf_imp.create_builtin(_pf_ns(name=_pf_name))\n"
+        "    _pf_sys.modules[_pf_name] = _pf_mod\n"
+        "    if '.' in _pf_name:\n"
+        "        _pf_parent, _pf_child = _pf_name.rsplit('.', 1)\n"
+        "        setattr(_pf_sys.modules[_pf_parent], _pf_child, _pf_mod)\n"
+        "\n"
+    )
 
 
 def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> tuple[Path, dict, str]:
@@ -352,8 +371,6 @@ def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> t
     # extra modules first (plain C files)
     for dotted in extra_names:
         flat = dotted.replace(".", "__")
-        if modules.modules[dotted].name == "__init__.py":
-            _mark_embedded_package(pyx_files[dotted])
         c_file = obj_dir / f"{flat}.c"
         _run([*_cython_cmd(), "-3", f"--module-name={dotted}", "-o", str(c_file),
               str(pyx_files[dotted])], what=f"Cython({dotted})")
@@ -368,6 +385,11 @@ def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> t
     cmd = [*_cython_cmd(), "--embed", "-3", "-o", str(entry_c), str(pyx_files[entry_name])]
     if extra_names:
         cmd.insert(2, "--embed-modules=" + ",".join(extra_names))
+    if extra_names:
+        # the entry's own pyx is compiled into the binary's main module: register the
+        # embedded submodules before its first import
+        _insert_after_directives(pyx_files[entry_name],
+                                 _embedded_registration_code(extra_names))
     _run(cmd, what="Cython embed")
     text = entry_c.read_text(encoding="utf-8")
     for dotted in extra_names:
