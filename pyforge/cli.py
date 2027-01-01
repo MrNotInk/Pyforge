@@ -359,9 +359,11 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         shutil.rmtree(pycache, ignore_errors=True)
         removed.append(str(pycache))
     if args.cache:
+        from .compiler import clear_build_cache
         from .jit import cache_dir, clear_cache
         clear_cache()
         removed.append(str(cache_dir()))
+        removed.extend(clear_build_cache())
     if not args.quiet:
         if removed:
             for item in removed:
@@ -444,7 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_clean = sub.add_parser("clean", help="remove build artefacts")
     p_clean.add_argument("path", nargs="?", default=".")
-    p_clean.add_argument("--cache", action="store_true", help="also clear the JIT cache (~/.cache/pyforge)")
+    p_clean.add_argument("--cache", action="store_true", help="also clear the JIT and build caches (~/.cache/pyforge)")
     _add_common(p_clean)
     p_clean.set_defaults(func=_cmd_clean)
     return parser
