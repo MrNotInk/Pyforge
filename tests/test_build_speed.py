@@ -17,7 +17,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pyforge import compiler
 from pyforge.codegen import generate_pyx
-from pyforge.compiler import BuildConfig, BuildError, _Translation, _cache_key, _translate_batch, build
+from pyforge.compiler import (BuildConfig, BuildError, _Translation, _cache_key, _partition,
+                              _translate_batch, build)
 
 _HAS_CYTHON = importlib.util.find_spec("Cython") is not None
 _POSIX = os.name == "posix"
@@ -158,10 +159,10 @@ class TestCacheBehaviour(unittest.TestCase):
         for i in range(n):
             pyx = self.tmp / f"mod{i}.pyx"
             pyx.write_text(f"def f{i}(int n):\n    return n + {i}\n")
-            items.append(_Translation(f"mod{i}", pyx, self.tmp / f"mod{i}.c", "none", lambda t: t))
+            items.append(_Translation(f"mod{i}", pyx, self.tmp / f"mod{i}.c", ["-3", f"--module-name=mod{i}"], "none", lambda t: t))
         return items
 
-    def test_batch_uses_one_cython_process_for_many_modules(self):
+    def test_batch_uses_one_process_per_core_at_most(self):
         items = self._modules(5)
         real_run = compiler._run
         calls = []
@@ -170,10 +171,25 @@ class TestCacheBehaviour(unittest.TestCase):
             calls.append(cmd)
             return real_run(cmd, *a, **k)
 
-        with mock.patch.object(compiler, "_run", side_effect=counting_run):
+        with mock.patch.dict(os.environ, {"PYFORGE_JOBS": "3"}), \
+                mock.patch.object(compiler, "_run", side_effect=counting_run):
             _translate_batch(items)
-        self.assertEqual(len(calls), 1, "all misses must be translated by a single process")
+        self.assertEqual(len(calls), 3, "5 modules on 3 jobs -> 3 Cython processes")
         self.assertTrue(all(i.c_out.is_file() for i in items))
+
+    def test_batch_single_job_uses_one_process(self):
+        items = self._modules(5)
+        real_run = compiler._run
+        calls = []
+
+        def counting_run(cmd, *a, **k):
+            calls.append(cmd)
+            return real_run(cmd, *a, **k)
+
+        with mock.patch.dict(os.environ, {"PYFORGE_JOBS": "1"}), \
+                mock.patch.object(compiler, "_run", side_effect=counting_run):
+            _translate_batch(items)
+        self.assertEqual(len(calls), 1)
 
     def test_batch_cache_hit_skips_cython(self):
         items = self._modules(3)
@@ -203,11 +219,35 @@ class TestCacheBehaviour(unittest.TestCase):
         self.assertEqual(items[0].c_out.read_bytes(), reference.read_bytes())
 
     @unittest.skipUnless(_HAS_CYTHON, "Cython not installed")
+    def test_batch_entry_embed_matches_cython_command_line(self):
+        entry_pyx = self.tmp / "main.pyx"
+        entry_pyx.write_text("def f():\n    return 1\n")
+        embedded = ["helper"]
+        item = _Translation("main", entry_pyx, self.tmp / "main_embed.c",
+                            ["--embed", "--embed-modules=helper", "-3"], "embed:helper",
+                            lambda t: t, embed=embedded)
+        plain_pyx = self.tmp / "plain.pyx"
+        plain_pyx.write_text("def g():\n    return 2\n")
+        plain = _Translation("plain", plain_pyx, self.tmp / "plain.c", ["-3", "--module-name=plain"],
+                             "none", lambda t: t)
+        _translate_batch([item, plain])
+        reference = self.tmp / "reference_embed.c"
+        subprocess.run([sys.executable, "-m", "cython", "--embed", "--embed-modules=helper", "-3",
+                        "-o", str(reference), str(entry_pyx)], check=True)
+        self.assertEqual(item.c_out.read_bytes(), reference.read_bytes())
+        # the embed setting must not leak into the plain module in the same process
+        # the embed setting must not leak: the plain module matches the plain cython command
+        plain_ref = self.tmp / "plain_ref.c"
+        subprocess.run([sys.executable, "-m", "cython", "-3", "--module-name=plain",
+                        "-o", str(plain_ref), str(plain_pyx)], check=True)
+        self.assertEqual(plain.c_out.read_bytes(), plain_ref.read_bytes())
+
+    @unittest.skipUnless(_HAS_CYTHON, "Cython not installed")
     def test_batch_reports_a_broken_module(self):
         bad = self.tmp / "bad.pyx"
         bad.write_text("def f(:\n    return 1\n")
         with self.assertRaises(BuildError):
-            _translate_batch([_Translation("bad", bad, self.tmp / "bad.c", "none", lambda t: t)])
+            _translate_batch([_Translation("bad", bad, self.tmp / "bad.c", ["-3", "--module-name=bad"], "none", lambda t: t)])
 
 
 class TestClearBuildCache(unittest.TestCase):
@@ -223,6 +263,32 @@ class TestClearBuildCache(unittest.TestCase):
             self.assertFalse((Path(tmp) / "c").exists())
             self.assertFalse((Path(tmp) / "obj").exists())
             self.assertTrue((Path(tmp) / "jit").exists(), "JIT cache must be left alone")
+
+
+class TestPartition(unittest.TestCase):
+    def _items(self, sizes):
+        tmp = Path(tempfile.mkdtemp())
+        items = []
+        for i, n in enumerate(sizes):
+            pyx = tmp / f"m{i}.pyx"
+            pyx.write_text("x" * n)
+            items.append(_Translation(f"m{i}", pyx, tmp / f"m{i}.c", ["-3"], "none", lambda t: t))
+        return items
+
+    def test_every_module_in_exactly_one_group(self):
+        items = self._items([10, 500, 30, 20, 700, 5, 90])
+        groups = _partition(items, 3)
+        flat = [it.module for g in groups for it in g]
+        self.assertEqual(sorted(flat), sorted(it.module for it in items))
+        self.assertEqual(len(groups), 3)
+
+    def test_groups_are_balanced_by_size(self):
+        items = self._items([800, 700, 100, 100, 100, 100])
+        loads = sorted(sum(it.pyx.stat().st_size for it in g) for g in _partition(items, 2))
+        self.assertLessEqual(loads[1] - loads[0], 200)
+
+    def test_never_more_groups_than_modules(self):
+        self.assertEqual(len(_partition(self._items([1, 2]), 8)), 2)
 
 
 class TestJobsCount(unittest.TestCase):

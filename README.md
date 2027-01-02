@@ -189,17 +189,17 @@ from `[tool.hatch.version] path` when it is dynamic.
 
 ### Build speed
 
-The embedded modules of a binary are translated by one Cython process (starting a process per
-module costs about 0.6 s of setup each), while the entry module's embedded translation runs
-alongside it. Each module's C compile then runs in parallel, one job per CPU core by default.
-Cython's output and the compiled objects are also cached,
-keyed on their inputs: the Python source, the Cython and C compiler versions, the compiler
-flags, and the Python version. A rebuild therefore only recompiles modules whose source or
-inputs changed. The cache applies to every build made with the default Cython backend.
+A binary's modules are translated by Cython in parallel: one Cython process per core, with
+the modules split by source size. Cython's own startup costs about 0.6 s per process, so a
+process handles several modules rather than one. Each C file is then compiled in parallel,
+one job per core. Cython's output and the compiled objects are cached, keyed on their
+inputs: the Python source, the Cython and C compiler versions, the compiler flags, and the
+Python version. A rebuild therefore only recompiles modules whose source or inputs changed.
+The cache applies to every build made with the default Cython backend.
 
 | Variable | Effect |
 |---|---|
-| `PYFORGE_JOBS=N` | Maximum number of modules built at once. Default: CPU count. |
+| `PYFORGE_JOBS=N` | Maximum number of Cython processes and C compiles running at once. Default: the CPU cores this process may use. |
 | `PYFORGE_NO_CACHE=1` | Ignore and do not write the build cache. |
 | `PYFORGE_CACHE=/path` | Store the build cache under `/path/c` and `/path/obj`. |
 
