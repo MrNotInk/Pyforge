@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,7 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pyforge import compiler
 from pyforge.codegen import generate_pyx
-from pyforge.compiler import BuildConfig, BuildError, _cache_key, _run_parallel, build
+from pyforge.compiler import BuildConfig, BuildError, _Translation, _cache_key, _translate_batch, build
 
 _HAS_CYTHON = importlib.util.find_spec("Cython") is not None
 _POSIX = os.name == "posix"
@@ -154,24 +153,61 @@ class TestCacheBehaviour(unittest.TestCase):
             build(BuildConfig(**{**cfg, "output": self.tmp / "b"}))
         self.assertGreater(_compile_count(self.log), first)
 
-    def test_cython_translation_is_cached(self):
-        pyx = self.tmp / "x.pyx"
-        pyx.write_text("def f(int n):\n    return n + 1\n")
-        out = self.tmp / "x.c"
-        calls = []
+    def _modules(self, n: int) -> list:
+        items = []
+        for i in range(n):
+            pyx = self.tmp / f"mod{i}.pyx"
+            pyx.write_text(f"def f{i}(int n):\n    return n + {i}\n")
+            items.append(_Translation(f"mod{i}", pyx, self.tmp / f"mod{i}.c", "none", lambda t: t))
+        return items
+
+    def test_batch_uses_one_cython_process_for_many_modules(self):
+        items = self._modules(5)
         real_run = compiler._run
+        calls = []
 
         def counting_run(cmd, *a, **k):
             calls.append(cmd)
             return real_run(cmd, *a, **k)
 
         with mock.patch.object(compiler, "_run", side_effect=counting_run):
-            compiler._cython_to_c(pyx, out, ["-3", "--module-name=x"], "none", lambda t: t, "Cython")
-            first_c = out.read_text()
-            out.unlink()
-            compiler._cython_to_c(pyx, out, ["-3", "--module-name=x"], "none", lambda t: t, "Cython")
-        self.assertEqual(len(calls), 1, "second translation of identical input must hit the cache")
-        self.assertEqual(out.read_text(), first_c)
+            _translate_batch(items)
+        self.assertEqual(len(calls), 1, "all misses must be translated by a single process")
+        self.assertTrue(all(i.c_out.is_file() for i in items))
+
+    def test_batch_cache_hit_skips_cython(self):
+        items = self._modules(3)
+        _translate_batch(items)
+        first = [i.c_out.read_text() for i in items]
+        for i in items:
+            i.c_out.unlink()
+        real_run = compiler._run
+        calls = []
+
+        def counting_run(cmd, *a, **k):
+            calls.append(cmd)
+            return real_run(cmd, *a, **k)
+
+        with mock.patch.object(compiler, "_run", side_effect=counting_run):
+            _translate_batch(items)
+        self.assertEqual(calls, [], "identical inputs must come from the cache")
+        self.assertEqual([i.c_out.read_text() for i in items], first)
+
+    @unittest.skipUnless(_HAS_CYTHON, "Cython not installed")
+    def test_batch_output_matches_cython_command_line(self):
+        items = self._modules(1)
+        _translate_batch(items)
+        reference = self.tmp / "reference.c"
+        subprocess.run([sys.executable, "-m", "cython", "-3", "--module-name=mod0",
+                        "-o", str(reference), str(items[0].pyx)], check=True)
+        self.assertEqual(items[0].c_out.read_bytes(), reference.read_bytes())
+
+    @unittest.skipUnless(_HAS_CYTHON, "Cython not installed")
+    def test_batch_reports_a_broken_module(self):
+        bad = self.tmp / "bad.pyx"
+        bad.write_text("def f(:\n    return 1\n")
+        with self.assertRaises(BuildError):
+            _translate_batch([_Translation("bad", bad, self.tmp / "bad.c", "none", lambda t: t)])
 
 
 class TestClearBuildCache(unittest.TestCase):
@@ -189,35 +225,16 @@ class TestClearBuildCache(unittest.TestCase):
             self.assertTrue((Path(tmp) / "jit").exists(), "JIT cache must be left alone")
 
 
-class TestParallelRunner(unittest.TestCase):
-    def test_results_are_collected_per_task(self):
-        tasks = [(f"t{i}", (lambda i=i: Path(f"/x/{i}"))) for i in range(5)]
-        got = _run_parallel(tasks)
-        self.assertEqual(got, {f"t{i}": Path(f"/x/{i}") for i in range(5)})
-
-    def test_tasks_really_overlap(self):
-        def slow():
-            time.sleep(0.3)
-            return Path("/x")
-        with mock.patch.dict(os.environ, {"PYFORGE_JOBS": "4"}):
-            start = time.perf_counter()
-            _run_parallel([(f"t{i}", slow) for i in range(4)])
-            elapsed = time.perf_counter() - start
-        self.assertLess(elapsed, 0.3 * 4 * 0.75, "four 0.3 s tasks should not run back to back")
-
-    def test_first_failure_is_raised(self):
-        def boom():
-            raise BuildError("C compilation failed: x")
-        def ok():
-            return Path("/x")
-        with self.assertRaises(BuildError):
-            _run_parallel([("a", boom), ("b", ok)])
-
+class TestJobsCount(unittest.TestCase):
     def test_jobs_env_override(self):
         with mock.patch.dict(os.environ, {"PYFORGE_JOBS": "1"}):
             self.assertEqual(compiler._jobs_count(8), 1)
         with mock.patch.dict(os.environ, {"PYFORGE_JOBS": "junk"}):
             self.assertGreaterEqual(compiler._jobs_count(8), 1)
+
+    def test_never_more_jobs_than_tasks(self):
+        with mock.patch.dict(os.environ, {"PYFORGE_JOBS": "64"}):
+            self.assertEqual(compiler._jobs_count(3), 3)
 
 
 if __name__ == "__main__":

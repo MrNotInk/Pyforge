@@ -20,7 +20,9 @@ then Cython -> C -> gcc.
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
+import json
 import os
 import platform
 import re
@@ -30,9 +32,10 @@ import subprocess
 import sys
 import sysconfig
 import tarfile
+import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Callable
@@ -367,14 +370,19 @@ def clear_build_cache() -> list[str]:
     return removed
 
 
-def _cc_identity() -> str:
-    cc = _cc()
+@functools.lru_cache(maxsize=8)
+def _cc_version(cc: str) -> str:
+    """First line of `cc --version`, looked up once per compiler per process."""
     try:
         out = subprocess.run([cc, "--version"], capture_output=True, text=True, timeout=30).stdout
     except (OSError, subprocess.SubprocessError):
         out = ""
-    first = out.splitlines()[0] if out.strip() else "unknown"
-    return f"{cc}|{first}"
+    return out.splitlines()[0] if out.strip() else "unknown"
+
+
+def _cc_identity() -> str:
+    cc = _cc()
+    return f"{cc}|{_cc_version(cc)}"
 
 
 def _python_identity() -> str:
@@ -383,16 +391,84 @@ def _python_identity() -> str:
 
 def _cython_identity() -> str:
     try:
-        import Cython
-        return Cython.__version__
+        from importlib.metadata import version
+        return version("Cython")
     except Exception:
         return "unknown"
 
 
-def _cython_to_c(pyx: Path, c_out: Path, args: list[str], post_tag: str,
-                 post: Callable[[str], str], what: str) -> None:
-    """Translate `pyx` to `c_out`, reusing a cached result when the inputs are unchanged."""
-    key = _cache_key("cython", _cython_identity(), " ".join(args), post_tag, pyx.read_bytes())
+def _cython_key(args: list[str], post_tag: str, pyx: Path) -> str:
+    return _cache_key("cython", _cython_identity(), " ".join(args), post_tag, pyx.read_bytes())
+
+
+# Cython keeps --embed settings in module-level globals, so it is not safe to share a
+# process between an embedded entry and plain modules. This driver translates a batch of
+# plain modules in one process: Cython's per-process setup costs about 0.6 s, so one
+# process for N modules is much faster than N processes. Its output is identical to
+# `cython -3 --module-name=<module>` for each module.
+_CYTHON_DRIVER = """\
+import json, sys
+from Cython.Compiler.Main import CompilationOptions, compile as cy_compile, default_options
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    specs = json.load(fh)
+failed = 0
+for spec in specs:
+    try:
+        opts = CompilationOptions(default_options, language_level=3,
+                                  module_name=spec["module"], output_file=spec["out"])
+        if cy_compile(spec["pyx"], options=opts, full_module_name=spec["module"]).num_errors:
+            failed += 1
+    except Exception as exc:
+        print("Cython(" + spec["module"] + "): " + type(exc).__name__ + ": " + str(exc), file=sys.stderr)
+        failed += 1
+sys.exit(1 if failed else 0)
+"""
+
+
+@dataclass
+class _Translation:
+    module: str
+    pyx: Path
+    c_out: Path
+    post_tag: str                       # identifies `post` in the cache key
+    post: Callable[[str], str]          # applied to Cython's output before it is used
+
+
+def _translate_batch(items: list[_Translation], what: str = "Cython") -> None:
+    """Write the C for every module. Cache hits are copied; the rest go to one Cython process."""
+    pending: list[tuple[_Translation, str]] = []
+    for item in items:
+        key = _cython_key(["-3", f"--module-name={item.module}"], item.post_tag, item.pyx)
+        hit = _cache_get("c", key)
+        if hit is not None:
+            shutil.copyfile(hit, item.c_out)
+        else:
+            pending.append((item, key))
+    if not pending:
+        return
+    if importlib_find("Cython"):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = Path(tmp) / "cython_driver.py"
+            driver.write_text(_CYTHON_DRIVER, encoding="utf-8")
+            spec_file = Path(tmp) / "specs.json"
+            spec_file.write_text(json.dumps([
+                {"module": item.module, "pyx": str(item.pyx), "out": str(item.c_out)}
+                for item, _ in pending]), encoding="utf-8")
+            _run([sys.executable, str(driver), str(spec_file)], what=what)
+    else:
+        for item, _ in pending:
+            _run([*_cython_cmd(), "-3", f"--module-name={item.module}", "-o", str(item.c_out),
+                  str(item.pyx)], what=f"{what}({item.module})")
+    for item, key in pending:
+        item.c_out.write_text(item.post(item.c_out.read_text(encoding="utf-8")), encoding="utf-8")
+        _cache_put("c", key, item.c_out)
+
+
+def _cython_embed_to_c(pyx: Path, c_out: Path, args: list[str], post_tag: str,
+                       post: Callable[[str], str], what: str) -> None:
+    """Translate the entry module with --embed (its own process; see _CYTHON_DRIVER)."""
+    key = _cython_key(args, post_tag, pyx)
     hit = _cache_get("c", key)
     if hit is not None:
         shutil.copyfile(hit, c_out)
@@ -421,24 +497,6 @@ def _jobs_count(n_tasks: int) -> int:
     if limit <= 0:
         limit = os.cpu_count() or 1
     return max(1, min(limit, n_tasks))
-
-
-def _run_parallel(tasks: list[tuple[str, Callable[[], Path]]]) -> dict[str, Path]:
-    """Run independent build steps concurrently. The first failure is raised."""
-    if len(tasks) == 1:
-        name, fn = tasks[0]
-        return {name: fn()}
-    results: dict[str, Path] = {}
-    with ThreadPoolExecutor(max_workers=_jobs_count(len(tasks))) as pool:
-        futures = {pool.submit(fn): name for name, fn in tasks}
-        try:
-            for fut in as_completed(futures):
-                results[futures[fut]] = fut.result()
-        except BaseException:
-            for fut in futures:
-                fut.cancel()
-            raise
-    return results
 
 
 def _rename_init_symbol(c_text: str, old: str, new: str) -> str:
@@ -501,8 +559,9 @@ def _embedded_registration_code(names: list[str]) -> str:
 def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> tuple[Path, dict, str]:
     """Build a plain (non-standalone) executable into work/'app'. Returns path.
 
-    Each module's Cython translation and C compilation is independent of the others,
-    so they run concurrently (see _run_parallel); the link step waits for all of them.
+    Pipeline: the entry module's --embed translation runs in its own process while the
+    other modules are translated together in one Cython process; each module's C
+    compile then runs as soon as its C exists, in parallel. The link waits for all.
     """
     src_dir = work / "src"
     pyx_files, report_bits, preview = _generate_sources(cfg, modules, src_dir, log)
@@ -515,24 +574,14 @@ def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> t
 
     if extra_names:
         # the entry's own pyx is compiled into the binary's main module: register the
-        # embedded submodules before its first import (done before any job reads it)
+        # embedded submodules before its first import (before any job reads it)
         _insert_after_directives(pyx_files[entry_name],
                                  _embedded_registration_code(extra_names))
 
-    def module_job(dotted: str) -> Path:
-        flat = dotted.replace(".", "__")
-        last = dotted.split(".")[-1]
-        c_file = obj_dir / f"{flat}.c"
-        obj = obj_dir / f"{flat}.o"
-        _cython_to_c(pyx_files[dotted], c_file, ["-3", f"--module-name={dotted}"],
-                     post_tag=f"rename:{last}->{flat}",
-                     post=lambda text: _rename_init_symbol(text, last, flat),
-                     what=f"Cython({dotted})")
-        _cc_to_file(c_file, obj, compile_args, what="C compilation")
-        return obj
+    def flat(dotted: str) -> str:
+        return dotted.replace(".", "__")
 
     def entry_job() -> Path:
-        entry_c = obj_dir / "entry_embed.c"
         embed_args = ["--embed"]
         if extra_names:
             embed_args.append("--embed-modules=" + ",".join(extra_names))
@@ -540,23 +589,49 @@ def _build_binary_at(cfg: BuildConfig, modules: ModuleMap, work: Path, log) -> t
 
         def rename_embedded(text: str) -> str:
             for dotted in extra_names:
-                text = _rename_init_symbol(text, dotted, dotted.replace(".", "__"))
+                text = _rename_init_symbol(text, dotted, flat(dotted))
             return text
 
-        _cython_to_c(pyx_files[entry_name], entry_c, embed_args,
-                     post_tag="embed:" + ",".join(extra_names),
-                     post=rename_embedded, what="Cython embed")
+        entry_c = obj_dir / "entry_embed.c"
+        _cython_embed_to_c(pyx_files[entry_name], entry_c, embed_args,
+                           post_tag="embed:" + ",".join(extra_names),
+                           post=rename_embedded, what="Cython embed")
         entry_obj = obj_dir / "entry_embed.o"
         _cc_to_file(entry_c, entry_obj, compile_args, what="C compilation")
         return entry_obj
 
-    tasks: list[tuple[str, Callable[[], Path]]] = [(entry_name, entry_job)]
-    tasks += [(dotted, partial(module_job, dotted)) for dotted in extra_names]
-    if extra_names:
-        log(f"Translating and compiling {len(tasks)} module(s) in parallel "
-            f"({_jobs_count(len(tasks))} job(s))")
-    built = _run_parallel(tasks)
-    objects = [built[entry_name]] + [built[dotted] for dotted in extra_names]
+    def module_cc(dotted: str) -> Path:
+        obj = obj_dir / f"{flat(dotted)}.o"
+        _cc_to_file(obj_dir / f"{flat(dotted)}.c", obj, compile_args, what="C compilation")
+        return obj
+
+    objects_by_name: dict[str, Path] = {}
+    futures: dict[str, object] = {}
+    with ThreadPoolExecutor(max_workers=_jobs_count(len(extra_names) + 1)) as pool:
+        entry_future = pool.submit(entry_job)
+        try:
+            if extra_names:
+                log(f"Translating {len(extra_names)} embedded module(s) with Cython "
+                    f"in one process; compiling in parallel")
+                items = []
+                for dotted in extra_names:
+                    last = dotted.split(".")[-1]
+                    items.append(_Translation(
+                        dotted, pyx_files[dotted], obj_dir / f"{flat(dotted)}.c",
+                        post_tag=f"rename:{last}->{flat(dotted)}",
+                        post=partial(_rename_init_symbol, old=last, new=flat(dotted))))
+                _translate_batch(items, what="Cython")
+                for dotted in extra_names:
+                    futures[dotted] = pool.submit(module_cc, dotted)
+                for dotted in extra_names:
+                    objects_by_name[dotted] = futures[dotted].result()
+            entry_obj = entry_future.result()
+        except BaseException:
+            entry_future.cancel()
+            for fut in futures.values():
+                fut.cancel()
+            raise
+    objects = [entry_obj] + [objects_by_name[d] for d in extra_names]
 
     log("Linking executable against libpython")
     out_bin = work / "app"
@@ -583,8 +658,8 @@ def _build_module_at(cfg: BuildConfig, entry: Path, work: Path, log) -> tuple[Pa
     last = name.split(".")[-1]
     c_file = work / f"{last}.c"
     log("Generating C and building extension module")
-    _cython_to_c(pyx_files[name], c_file, ["-3", f"--module-name={name}"],
-                 post_tag="none", post=lambda text: text, what="Cython")
+    _translate_batch([_Translation(name, pyx_files[name], c_file, "none", lambda text: text)],
+                     what="Cython")
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     # a package's __init__ is stored as __init__<suffix> inside the package directory
     file_stem = "__init__" if entry.stem == "__init__" else last

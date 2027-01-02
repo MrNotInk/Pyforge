@@ -189,8 +189,10 @@ from `[tool.hatch.version] path` when it is dynamic.
 
 ### Build speed
 
-Every module is translated and compiled as an independent job, and the jobs run in parallel
-(one per CPU core by default). Cython's output and the compiled objects are also cached,
+The embedded modules of a binary are translated by one Cython process (starting a process per
+module costs about 0.6 s of setup each), while the entry module's embedded translation runs
+alongside it. Each module's C compile then runs in parallel, one job per CPU core by default.
+Cython's output and the compiled objects are also cached,
 keyed on their inputs: the Python source, the Cython and C compiler versions, the compiler
 flags, and the Python version. A rebuild therefore only recompiles modules whose source or
 inputs changed. The cache applies to every build made with the default Cython backend.
